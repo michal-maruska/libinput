@@ -408,4 +408,5 @@ LIBINPUT_1.33 {
 	libinput_device_config_tap_get_multi_finger_drag_enabled;
 	libinput_device_config_tap_get_default_multi_finger_drag_enabled;
 	libinput_device_config_tap_set_multi_finger_drag_enabled;
+	libinput_register_fork;
 } LIBINPUT_1.31;
