@@ -134,6 +134,7 @@ struct record_context {
 
 	bool had_events;
 	bool stop;
+	bool no_events;
 };
 
 #define resize(array_, sz_) \
@@ -1377,7 +1378,9 @@ print_system_header(FILE *fp)
 		char osrstr[256] = "unknown";
 
 		while (fgets(osrstr, sizeof(osrstr), osrelease)) {
-			osrstr[strlen(osrstr) - 1] = '\0'; /* linebreak */
+			size_t len = strlen(osrstr);
+			if (len > 0 && osrstr[len - 1] == '\n')
+				osrstr[len - 1] = '\0'; /* linebreak */
 
 			if (!distro && strstartswith(osrstr, "ID="))
 				distro = strstrip(&osrstr[3], "\"'");
@@ -1693,7 +1696,7 @@ print_hid_report_descriptor(struct record_device *dev)
 	if (len <= 0)
 		return;
 
-	fd = open(syspath, O_RDONLY);
+	fd = open(syspath, O_RDONLY | O_CLOEXEC);
 	if (fd == -1)
 		return;
 
@@ -1721,7 +1724,7 @@ print_hid_report_descriptor(struct record_device *dev)
 	iprintf(dev->fp, I_NONE, "\n");
 	iprintf(dev->fp, I_DEVICE, "]\n");
 
-	close(fd);
+	xclose(&fd);
 }
 
 static void
@@ -1924,7 +1927,7 @@ select_device(void)
 		char path[PATH_MAX];
 
 		snprintf(path, sizeof(path), "/dev/input/%s", entry->d_name);
-		_cleanup_(xclose) int fd = open(path, O_RDONLY);
+		_cleanup_(xclose) int fd = open(path, O_RDONLY | O_CLOEXEC);
 		if (fd < 0) {
 			if (errno == EACCES)
 				has_eaccess = true;
@@ -2034,6 +2037,8 @@ open_output_files(struct record_context *ctx, bool is_prefix)
 		if (d->fp)
 			continue;
 		d->fp = tmpfile();
+		if (!d->fp)
+			return false;
 	}
 
 	return true;
@@ -2103,7 +2108,7 @@ destroy_source(struct record_context *ctx, struct source *source)
 {
 	list_remove(&source->link);
 	epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, source->fd, NULL);
-	close(source->fd);
+	xclose(&source->fd);
 	free(source);
 }
 
@@ -2147,19 +2152,41 @@ hidraw_dispatch(struct record_context *ctx, int fd, void *data)
 }
 
 static int
-dispatch_sources(struct record_context *ctx)
+wait_for_sources(struct record_context *ctx,
+		 struct epoll_event *ep,
+		 int max_events,
+		 int timeout_ms)
 {
-	struct source *source;
-	struct epoll_event ep[64];
-	int i, count;
-	int timeout = usec_to_millis(ctx->timeout);
-
-	count = epoll_wait(ctx->epoll_fd,
-			   ep,
-			   ARRAY_LENGTH(ep),
-			   timeout > 0 ? timeout : -1);
+	int count = epoll_wait(ctx->epoll_fd, ep, max_events, timeout_ms);
 	if (count < 0)
 		return -errno;
+
+	return count;
+}
+
+static void
+dispatch_ready_sources(struct record_context *ctx, struct epoll_event *ep, int count)
+{
+
+	for (int i = 0; i < count; ++i) {
+		struct source *source = ep[i].data.ptr;
+		if (source->fd == -1)
+			continue;
+
+		source->dispatch(ctx, source->fd, source->user_data);
+	}
+}
+
+static int
+dispatch_sources(struct record_context *ctx)
+{
+	struct epoll_event ep[64];
+	int timeout = usec_to_millis(ctx->timeout);
+
+	int count =
+		wait_for_sources(ctx, ep, ARRAY_LENGTH(ep), timeout > 0 ? timeout : -1);
+	if (count < 0)
+		return count;
 
 	if (count > 0) {
 		usec_t now = usec_from_now();
@@ -2170,13 +2197,7 @@ dispatch_sources(struct record_context *ctx)
 		}
 	}
 
-	for (i = 0; i < count; ++i) {
-		source = ep[i].data.ptr;
-		if (source->fd == -1)
-			continue;
-
-		source->dispatch(ctx, source->fd, source->user_data);
-	}
+	dispatch_ready_sources(ctx, ep, count);
 
 	return count;
 }
@@ -2234,6 +2255,34 @@ mainloop(struct record_context *ctx)
 	do {
 		struct record_device *d;
 
+		struct epoll_event ep[64] = { 0 };
+		int count = 0;
+
+		if (autorestart) {
+			fprintf(stderr,
+				"%sWaiting for events...\n",
+				isatty(STDERR_FILENO) ? "" : "# ");
+
+			/* Don't create the output file until we have events */
+			count = wait_for_sources(ctx, ep, ARRAY_LENGTH(ep), -1);
+			if (count < 0) {
+				fprintf(stderr, "Error: %s\n", strerror(-count));
+				ctx->stop = true;
+				break;
+			}
+
+			bool has_event_source = false;
+			for (int i = 0; i < count; i++) {
+				struct source *s = ep[i].data.ptr;
+				if (s->dispatch != signalfd_dispatch)
+					has_event_source = true;
+			}
+			if (!has_event_source) {
+				dispatch_ready_sources(ctx, ep, count);
+				break;
+			}
+		}
+
 		if (!open_output_files(ctx, autorestart)) {
 			fprintf(stderr,
 				"Failed to open '%s'\n",
@@ -2256,50 +2305,60 @@ mainloop(struct record_context *ctx)
 
 		iprintf(ctx->first_device->fp, I_TOPLEVEL, "devices:\n");
 
-		/* we only print the first device's description, the
-		 * rest is assembled after CTRL+C */
 		list_for_each(d, &ctx->devices, link) {
 			print_device_description(d);
-			iprintf(d->fp, I_DEVICE, "events:\n");
+			iprintf(d->fp,
+				I_DEVICE,
+				"events:%s\n",
+				ctx->no_events ? " []" : "");
 		}
 
-		ctx->timestamps.last_wall_time = usec_from_now();
-		print_wall_time(ctx);
+		if (!ctx->no_events) {
+			ctx->timestamps.last_wall_time = usec_from_now();
+			print_wall_time(ctx);
 
-		if (ctx->libinput) {
-			libinput_dispatch(ctx->libinput);
-			handle_libinput_events(ctx, ctx->first_device, true);
-		}
-
-		while (true) {
-			int rc = dispatch_sources(ctx);
-			if (rc < 0) { /* error */
-				fprintf(stderr, "Error: %s\n", strerror(-rc));
-				ctx->stop = true;
-				break;
+			if (ctx->libinput) {
+				libinput_dispatch(ctx->libinput);
+				handle_libinput_events(ctx, ctx->first_device, true);
 			}
 
-			/* set by the signalfd handler */
-			if (ctx->stop)
-				break;
+			if (autorestart) {
+				/* Dispatch the events that woke us up from
+				 * the idle wait */
+				dispatch_ready_sources(ctx, ep, count);
 
-			if (rc == 0) {
-				fprintf(stderr,
-					" ... timeout%s\n",
-					ctx->had_events ? "" : " (file is empty)");
-				break;
+				if (ctx->first_device->fp != stdout)
+					print_progress_bar();
 			}
 
-			if (ctx->first_device->fp != stdout)
-				print_progress_bar();
-		}
+			while (true) {
+				int rc = dispatch_sources(ctx);
+				if (rc < 0) { /* error */
+					fprintf(stderr, "Error: %s\n", strerror(-rc));
+					ctx->stop = true;
+					break;
+				}
 
-		if (autorestart) {
-			list_for_each(d, &ctx->devices, link) {
-				iprintf(d->fp,
-					I_NONE,
-					"# Closing after %us inactivity",
-					usec_to_seconds(ctx->timeout));
+				/* set by the signalfd handler */
+				if (ctx->stop)
+					break;
+
+				if (rc == 0) {
+					fprintf(stderr, " ... timeout\n");
+					break;
+				}
+
+				if (ctx->first_device->fp != stdout)
+					print_progress_bar();
+			}
+
+			if (autorestart) {
+				list_for_each(d, &ctx->devices, link) {
+					iprintf(d->fp,
+						I_NONE,
+						"# Closing after %us inactivity",
+						usec_to_seconds(ctx->timeout));
+				}
 			}
 		}
 
@@ -2324,17 +2383,7 @@ mainloop(struct record_context *ctx)
 			d->fp = NULL;
 		}
 
-		/* If we didn't have events, delete the file. */
 		if (!isatty(fileno(ctx->first_device->fp))) {
-			struct record_device *d;
-
-			if (!ctx->had_events && ctx->output_file.name_with_suffix) {
-				fprintf(stderr,
-					"No events recorded, deleting '%s'\n",
-					ctx->output_file.name_with_suffix);
-				unlink(ctx->output_file.name_with_suffix);
-			}
-
 			list_for_each(d, &ctx->devices, link) {
 				if (d->fp && d->fp != stdout) {
 					fclose(d->fp);
@@ -2342,16 +2391,15 @@ mainloop(struct record_context *ctx)
 				}
 			}
 		}
-		free(ctx->output_file.name_with_suffix);
-		ctx->output_file.name_with_suffix = NULL;
-	} while (autorestart && !ctx->stop);
+		free_clear(&ctx->output_file.name_with_suffix);
+	} while (!ctx->no_events && autorestart && !ctx->stop);
 
 	sigprocmask(SIG_UNBLOCK, &mask, NULL);
 
 	list_for_each_safe(source, &ctx->sources, link) {
 		destroy_source(ctx, source);
 	}
-	close(ctx->epoll_fd);
+	xclose(&ctx->epoll_fd);
 
 	return 0;
 }
@@ -2365,7 +2413,7 @@ init_device(struct record_context *ctx, const char *path, bool grab)
 
 	list_init(&d->hidraw_devices);
 
-	_cleanup_(xclose) int fd = open(d->devnode, O_RDONLY | O_NONBLOCK);
+	_cleanup_(xclose) int fd = open(d->devnode, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "Failed to open device %s (%m)\n", d->devnode);
 		return false;
@@ -2484,7 +2532,7 @@ init_hidraw(struct record_context *ctx)
 				 sizeof(hidraw_node),
 				 "/dev/%s",
 				 entry->d_name);
-			fd = open(hidraw_node, O_RDONLY | O_NONBLOCK);
+			fd = open(hidraw_node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 			if (fd == -1)
 				continue;
 
@@ -2503,7 +2551,7 @@ init_hidraw(struct record_context *ctx)
 static void
 usage(void)
 {
-	printf("Usage: %s [--help] [--all] [--autorestart=2] [--output-file filename] [/dev/input/event0] [...]\n"
+	printf("Usage: %s [--help] [--all] [--autorestart=2] [--output-file filename] [--no-events] [/dev/input/event0] [...]\n"
 	       "Common use-cases:\n"
 	       "\n"
 	       " sudo %s -o recording.yml\n"
@@ -2517,7 +2565,11 @@ usage(void)
 	       " sudo %s -o recording.yml /dev/input/event3 /dev/input/event4\n"
 	       "    Records the two devices into the same recordings file.\n"
 	       "\n"
+	       " sudo %s --no-events /dev/input/event3\n"
+	       "    Print the device description only, do not wait for events.\n"
+	       "\n"
 	       "For more information, see the %s(1) man page\n",
+	       program_invocation_short_name,
 	       program_invocation_short_name,
 	       program_invocation_short_name,
 	       program_invocation_short_name,
@@ -2619,6 +2671,7 @@ enum options {
 	OPT_LIBINPUT,
 	OPT_HIDRAW,
 	OPT_GRAB,
+	OPT_NO_EVENTS,
 };
 
 int
@@ -2639,6 +2692,7 @@ main(int argc, char **argv)
 		{ "with-libinput", no_argument, 0, OPT_LIBINPUT },
 		{ "with-hidraw", no_argument, 0, OPT_HIDRAW },
 		{ "grab", no_argument, 0, OPT_GRAB },
+		{ "no-events", no_argument, 0, OPT_NO_EVENTS },
 		{ 0, 0, 0, 0 },
 	};
 	struct record_device *d;
@@ -2698,6 +2752,9 @@ main(int argc, char **argv)
 		case OPT_GRAB:
 			grab = true;
 			break;
+		case OPT_NO_EVENTS:
+			ctx.no_events = true;
+			break;
 		default:
 			usage();
 			rc = EXIT_INVALID_USAGE;
@@ -2727,6 +2784,13 @@ main(int argc, char **argv)
 			ndevices--;
 		if (pos == FIRST)
 			optind++;
+	}
+
+	if (ctx.no_events && !usec_is_zero(ctx.timeout)) {
+		fprintf(stderr,
+			"Options --no-events and --autorestart are mutually exclusive\n");
+		rc = EXIT_INVALID_USAGE;
+		goto out;
 	}
 
 	if (!usec_is_zero(ctx.timeout) && output_arg == NULL) {
@@ -2774,7 +2838,7 @@ out:
 		struct hidraw *hidraw;
 
 		list_for_each_safe(hidraw, &d->hidraw_devices, link) {
-			close(hidraw->fd);
+			xclose(&hidraw->fd);
 			list_remove(&hidraw->link);
 			free(hidraw->name);
 			free(hidraw);
@@ -2784,6 +2848,7 @@ out:
 			libinput_device_unref(d->device);
 		free(d->devnode);
 		libevdev_free(d->evdev);
+		libevdev_free(d->evdev_prev);
 	}
 
 	libinput_unref(ctx.libinput);

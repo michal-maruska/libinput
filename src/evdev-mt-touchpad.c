@@ -333,7 +333,7 @@ tp_new_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
 	   again. That's a kernel bug, so let's complain. */
 	if (t->state == TOUCH_MAYBE_END) {
 		evdev_log_bug_kernel(tp->device,
-				     "touch %d ended and began in in same frame.\n",
+				     "touch %d ended and began in same frame.\n",
 				     t->index);
 		tp->nfingers_down++;
 		t->state = TOUCH_UPDATE;
@@ -369,6 +369,8 @@ tp_begin_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
 	t->tap.is_thumb = false;
 	t->tap.is_palm = false;
 	t->speed.exceeded_count = 0;
+	t->dwt.cumulative_distance_mm = 0.0;
+	t->dwt.distance_exceeded = false;
 	assert(tp->nfingers_down >= 1);
 	tp->hysteresis.last_motion_time = time;
 }
@@ -460,6 +462,7 @@ static void
 tp_stop_actions(struct tp_dispatch *tp, usec_t time)
 {
 	tp_edge_scroll_stop_events(tp, time);
+	tp_circular_scroll_stop_events(tp, time);
 	tp_gesture_cancel(tp, time);
 	tp_tap_suspend(tp, time);
 }
@@ -785,7 +788,8 @@ tp_touch_active(const struct tp_dispatch *tp, const struct tp_touch *t)
 	return (t->state == TOUCH_BEGIN || t->state == TOUCH_UPDATE) &&
 	       t->palm.state == PALM_NONE && !t->pinned.is_pinned &&
 	       !tp_thumb_ignored(tp, t) && tp_button_touch_active(tp, t) &&
-	       tp_edge_scroll_touch_active(tp, t);
+	       tp_edge_scroll_touch_active(tp, t) &&
+	       tp_circular_scroll_touch_active(tp, t);
 }
 
 bool
@@ -794,7 +798,8 @@ tp_touch_active_for_gesture(const struct tp_dispatch *tp, const struct tp_touch 
 	return (t->state == TOUCH_BEGIN || t->state == TOUCH_UPDATE) &&
 	       t->palm.state == PALM_NONE && !t->pinned.is_pinned &&
 	       !tp_thumb_ignored_for_gesture(tp, t) && tp_button_touch_active(tp, t) &&
-	       tp_edge_scroll_touch_active(tp, t);
+	       tp_edge_scroll_touch_active(tp, t) &&
+	       tp_circular_scroll_touch_active(tp, t);
 }
 
 static inline bool
@@ -1335,7 +1340,7 @@ tp_position_fake_touches(struct tp_dispatch *tp)
 		return;
 
 	/* We have at least one fake touch down. Find the top-most real
-	 * touch and copy its coordinates over to to all fake touches.
+	 * touch and copy its coordinates over to all fake touches.
 	 * This is more reliable than just taking the first touch.
 	 */
 	for (i = 0; i < tp->num_slots; i++) {
@@ -1683,6 +1688,18 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
 		tp_motion_hysteresis(tp, t);
 		tp_motion_history_push(t, time);
 
+		if (!t->dwt.distance_exceeded) {
+			struct device_coords raw_delta = tp_get_delta(t);
+			struct device_float_coords fdelta = {
+				.x = raw_delta.x,
+				.y = raw_delta.y,
+			};
+			struct phys_coords mm = tp_phys_delta(tp, fdelta);
+			t->dwt.cumulative_distance_mm += length_in_mm(mm);
+			if (t->dwt.cumulative_distance_mm >= 20.0)
+				t->dwt.distance_exceeded = true;
+		}
+
 		/* Touch speed handling: if we'are above the threshold,
 		 * count each event that we're over the threshold up to 10
 		 * events. Count down when we are below the speed.
@@ -1723,6 +1740,7 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
 
 	tp_button_handle_state(tp, time);
 	tp_edge_scroll_handle_state(tp, time);
+	tp_circular_scroll_handle_state(tp, time);
 
 	/*
 	 * We have a physical button down event on a clickpad. To avoid
@@ -1786,18 +1804,23 @@ tp_post_events(struct tp_dispatch *tp, usec_t time)
 
 	if (tp->palm.trackpoint_active || tp->dwt.keyboard_active) {
 		tp_edge_scroll_stop_events(tp, time);
+		tp_circular_scroll_stop_events(tp, time);
 		tp_gesture_cancel(tp, time);
 		return;
 	}
 
 	if (ignore_motion) {
 		tp_edge_scroll_stop_events(tp, time);
+		tp_circular_scroll_stop_events(tp, time);
 		tp_gesture_cancel_motion_gestures(tp, time);
 		tp_gesture_post_events(tp, time, true);
 		return;
 	}
 
 	if (tp_edge_scroll_post_events(tp, time) != 0)
+		return;
+
+	if (tp_circular_scroll_post_events(tp, time) != 0)
 		return;
 
 	tp_gesture_post_events(tp, time, false);
@@ -1837,23 +1860,25 @@ tp_handle_state(struct tp_dispatch *tp, usec_t time)
 _unused_ static inline void
 tp_debug_touch_state(struct tp_dispatch *tp, struct evdev_device *device)
 {
-	char buf[1024] = { 0 };
+	_autostrvfree_ char **strv = NULL;
 	struct tp_touch *t;
 	size_t i = 0;
 
 	tp_for_each_touch(tp, t) {
 		if (i >= tp->nfingers_down)
 			break;
-		sprintf(&buf[strlen(buf)],
-			"slot %zd: %04d/%04d p%03d %s |",
-			i++,
-			t->point.x,
-			t->point.y,
-			t->pressure,
-			tp_touch_active(tp, t) ? "" : "inactive");
+		strv = strv_append_printf(strv,
+					  "slot %zd: %04d/%04d p%03d %s",
+					  i++,
+					  t->point.x,
+					  t->point.y,
+					  t->pressure,
+					  tp_touch_active(tp, t) ? "" : "inactive");
 	}
-	if (buf[0] != '\0')
+	if (strv) {
+		_autofree_ char *buf = strv_join(strv, " | ");
 		evdev_log_debug(device, "touch state: %s\n", buf);
+	}
 }
 
 static void
@@ -1960,6 +1985,7 @@ tp_interface_remove(struct evdev_dispatch *dispatch)
 	tp_remove_buttons(tp);
 	tp_remove_sendevents(tp);
 	tp_remove_edge_scroll(tp);
+	tp_remove_circular_scroll(tp);
 	tp_remove_gesture(tp);
 }
 
@@ -2063,6 +2089,7 @@ tp_sync_touch(struct tp_dispatch *tp,
 {
 	struct libevdev *evdev = device->evdev;
 	int tracking_id;
+	int tool_type;
 
 	if (!libevdev_fetch_slot_value(evdev, slot, ABS_MT_POSITION_X, &t->point.x))
 		t->point.x = libevdev_get_event_value(evdev, EV_ABS, ABS_X);
@@ -2074,6 +2101,13 @@ tp_sync_touch(struct tp_dispatch *tp,
 
 	libevdev_fetch_slot_value(evdev, slot, ABS_MT_TOUCH_MAJOR, &t->major);
 	libevdev_fetch_slot_value(evdev, slot, ABS_MT_TOUCH_MINOR, &t->minor);
+
+	/* The kernel slot value persists across touches but evdev only
+	 * sends events on changes. If the value changed while our fd was
+	 * closed (e.g. send-events DISABLED), a stale is_tool_palm would
+	 * mark every new touch in this slot as palm, forever. */
+	if (libevdev_fetch_slot_value(evdev, slot, ABS_MT_TOOL_TYPE, &tool_type))
+		t->is_tool_palm = tool_type == MT_TOOL_PALM;
 
 	if (libevdev_fetch_slot_value(evdev, slot, ABS_MT_TRACKING_ID, &tracking_id) &&
 	    tracking_id != -1)
@@ -2225,6 +2259,31 @@ tp_key_ignore_for_dwt(unsigned int keycode)
 	}
 }
 
+static bool
+tp_pointer_motion_is_active(const struct tp_dispatch *tp, usec_t time)
+{
+	struct tp_touch *t;
+
+	if (tp->nfingers_down != 1)
+		return false;
+
+	tp_for_each_touch(tp, t) {
+		if (t->state != TOUCH_UPDATE)
+			continue;
+
+		if (!t->dwt.distance_exceeded)
+			continue;
+
+		if (usec_cmp(usec_delta(time, t->initial_time), usec_from_millis(500)) <
+		    0)
+			continue;
+
+		return true;
+	}
+
+	return false;
+}
+
 static void
 tp_keyboard_event(usec_t time, struct libinput_event *event, void *data)
 {
@@ -2267,6 +2326,22 @@ tp_keyboard_event(usec_t time, struct libinput_event *event, void *data)
 	}
 
 	if (!tp->dwt.keyboard_active) {
+		/* don't trigger if we have an ongoing action that
+		 * can't possibly be an accidental touch.
+		 */
+		if (tp_gesture_is_active(tp) || tp_edge_scroll_is_active(tp) ||
+		    tp_circular_scroll_is_active(tp) || tp_tap_dragging(tp) ||
+		    tp->buttons.state)
+			return;
+
+		/* don't trigger if the finger has been moving the pointer
+		 * for at least 500ms and has traveled more than 20mm total -
+		 * this is clearly an intentional pointer movement, not an
+		 * accidental palm/touch.
+		 */
+		if (tp_pointer_motion_is_active(tp, time))
+			return;
+
 		/* This is the first non-modifier key press. Check if the
 		 * modifier mask is set. If any modifier is down we don't
 		 * trigger dwt because it's likely to be combination like
@@ -2678,6 +2753,22 @@ evdev_tag_touchpad(struct evdev_device *device, struct udev_device *udev_device)
 	int bustype, vendor;
 	const char *prop;
 
+	prop = udev_device_get_property_value(udev_device, "ID_INTEGRATION");
+	if (prop) {
+		if (streq(prop, "internal")) {
+			evdev_tag_touchpad_internal(device);
+			return;
+		}
+
+		if (streq(prop, "external")) {
+			evdev_tag_touchpad_external(device);
+			return;
+		}
+
+		evdev_log_info(device, "tagged with unknown value %s\n", prop);
+	}
+
+	/* Fall back to ID_TOUCHPAD_INTEGRATION if ID_INTEGRATION is missing */
 	prop = udev_device_get_property_value(udev_device,
 					      "ID_INPUT_TOUCHPAD_INTEGRATION");
 	if (prop) {
@@ -3044,6 +3135,11 @@ tp_scroll_get_methods(struct tp_dispatch *tp)
 {
 	uint32_t methods = LIBINPUT_CONFIG_SCROLL_EDGE;
 
+	/* Round touchpads use circular scroll exclusively — edge and
+	 * two-finger scroll are both ill-suited to the geometry. */
+	if (evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_CIRCULAR_TOUCHPAD))
+		return LIBINPUT_CONFIG_SCROLL_CIRCULAR;
+
 	/* Any movement with more than one finger has random cursor
 	 * jumps. Don't allow for 2fg scrolling on this device, see
 	 * fdo bug 91135 */
@@ -3078,6 +3174,7 @@ tp_scroll_config_scroll_method_set_method(struct libinput_device *device,
 		return LIBINPUT_CONFIG_STATUS_SUCCESS;
 
 	tp_edge_scroll_stop_events(tp, time);
+	tp_circular_scroll_stop_events(tp, time);
 	tp_gesture_stop_twofinger_scroll(tp, time);
 
 	tp->scroll.method = method;
@@ -3102,7 +3199,9 @@ tp_scroll_get_default_method(struct tp_dispatch *tp)
 
 	methods = tp_scroll_get_methods(tp);
 
-	if (methods & LIBINPUT_CONFIG_SCROLL_2FG)
+	if (methods & LIBINPUT_CONFIG_SCROLL_CIRCULAR)
+		method = LIBINPUT_CONFIG_SCROLL_CIRCULAR;
+	else if (methods & LIBINPUT_CONFIG_SCROLL_2FG)
 		method = LIBINPUT_CONFIG_SCROLL_2FG;
 	else
 		method = LIBINPUT_CONFIG_SCROLL_EDGE;
@@ -3137,6 +3236,7 @@ static void
 tp_init_scroll(struct tp_dispatch *tp, struct evdev_device *device)
 {
 	tp_edge_scroll_init(tp, device);
+	tp_circular_scroll_init(tp, device);
 
 	evdev_init_natural_scroll(device);
 	/* Override natural scroll config for Apple touchpads */
@@ -3935,7 +4035,7 @@ tp_requires_rotation(struct tp_dispatch *tp, struct evdev_device *device)
 		paired = libwacom_get_paired_device(*d);
 		if (paired && libwacom_match_get_vendor_id(paired) == vid &&
 		    libwacom_match_get_product_id(paired) == pid) {
-			rotate = libwacom_is_reversible(dev);
+			rotate = libwacom_is_reversible(*d);
 			break;
 		}
 		d++;

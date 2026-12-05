@@ -37,9 +37,12 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include "util-files.h"
 #include "util-input-event.h"
 #include "util-macros.h"
+#include "util-strings.h"
 
+#include "libinput-util.h"
 #include "shared.h"
 
 static volatile sig_atomic_t stop = 0;
@@ -91,19 +94,20 @@ print_line(const char *format, ...)
 static void
 print_buttons(struct context *ctx, unsigned int *buttons, size_t sz)
 {
-	char buf[256] = { 0 };
-	size_t len = 0;
+	_autostrvfree_ char **strv = NULL;
 
 	for (size_t i = 0; i < sz; i++) {
-		const char *name;
-
 		if (buttons[i] == 0)
 			continue;
 
-		name = libevdev_event_code_get_name(EV_KEY, buttons[i]);
-		len += snprintf(&buf[len], sizeof(buf) - len, "%s ", name);
+		strv = strv_append_printf(
+			strv,
+			"%s",
+			libevdev_event_code_get_name(EV_KEY, buttons[i]));
 	}
-	print_line("  buttons: %s", buf);
+
+	_autofree_ char *btnstr = strv_join(strv, " ");
+	print_line("  buttons: %s", btnstr ? btnstr : "");
 }
 
 static void
@@ -256,8 +260,6 @@ static void
 handle_device_added(struct context *ctx, struct libinput_event *ev)
 {
 	struct libinput_device *device = libinput_event_get_device(ev);
-	struct udev_device *udev_device;
-	const char *devnode;
 
 	if (ctx->device)
 		return;
@@ -267,18 +269,21 @@ handle_device_added(struct context *ctx, struct libinput_event *ev)
 
 	ctx->device = libinput_device_ref(device);
 
-	udev_device = libinput_device_get_udev_device(device);
+	_unref_(udev_device) *udev_device = libinput_device_get_udev_device(device);
 	if (!udev_device)
 		return;
 
-	devnode = udev_device_get_devnode(udev_device);
+	const char *devnode = udev_device_get_devnode(udev_device);
 	if (devnode) {
-		int fd = open(devnode, O_RDONLY | O_NONBLOCK);
-		assert(fd != -1);
-		assert(libevdev_new_from_fd(fd, &ctx->evdev) == 0);
+		_cleanup_(xclose) int fd =
+			open(devnode, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd == -1)
+			return;
+		if (libevdev_new_from_fd(fd, &ctx->evdev) != 0) {
+			return;
+		}
+		ctx->fds[1].fd = steal_fd(&fd);
 	}
-
-	udev_device_unref(udev_device);
 }
 
 static void
@@ -295,8 +300,7 @@ handle_device_removed(struct context *ctx, struct libinput_event *ev)
 	libevdev_free(ctx->evdev);
 	ctx->evdev = NULL;
 
-	close(ctx->fds[1].fd);
-	ctx->fds[1].fd = -1;
+	xclose(&ctx->fds[1].fd);
 }
 
 static void

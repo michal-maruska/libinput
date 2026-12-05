@@ -36,6 +36,7 @@
 #include <stdlib.h>
 
 #include "util-macros.h"
+#include "util-mem.h"
 
 #define bit(x_) (1UL << (x_))
 #define NBITS(b) (b * 8)
@@ -43,7 +44,7 @@
 #define NLONGS(x) (((x) + LONG_BITS - 1) / LONG_BITS)
 #define NCHARS(x) ((size_t)(((x) + 7) / 8))
 
-/* This bitfield helper implementation is taken from from libevdev-util.h,
+/* This bitfield helper implementation is taken from libevdev-util.h,
  * except that it has been modified to work with arrays of unsigned chars
  */
 
@@ -260,6 +261,8 @@ _nonnull_(1) static inline void _infmask_ensure_size(infmask_t *mask, unsigned i
 	size_t required = _infmask_size_for_bit(bit);
 	if (required > mask->nmasks) {
 		mask->mask = realloc(mask->mask, required * sizeof(bitmask_t));
+		if (!mask->mask)
+			abort();
 		/* Zero out the new memory */
 		for (size_t i = mask->nmasks; i < required; i++)
 			mask->mask[i] = bitmask_new();
@@ -279,8 +282,7 @@ infmask_new(void)
 
 _nonnull_(1) static inline void infmask_reset(infmask_t *mask)
 {
-	free(mask->mask);
-	mask->mask = NULL;
+	free_clear(&mask->mask);
 	mask->nmasks = 0;
 }
 

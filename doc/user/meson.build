@@ -105,6 +105,7 @@ src_rst = files(
 	# svgs
 	'svg/button-debouncing-wave-diagram.svg',
 	'svg/button-scrolling.svg',
+	'svg/circular-scrolling.svg',
 	'svg/clickfinger.svg',
 	'svg/clickfinger-distance.svg',
 	'svg/edge-scrolling.svg',
@@ -131,6 +132,7 @@ src_rst = files(
 	'svg/tablet-intuos-modes.svg',
 	'svg/tablet-left-handed.svg',
 	'svg/tablet-out-of-bounds.svg',
+	'svg/tablet-touch-arbitration.svg',
 	'svg/tablet.svg',
 	'svg/tap-n-drag.svg',
 	'svg/thumb-detection.svg',

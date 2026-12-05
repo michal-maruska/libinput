@@ -438,6 +438,7 @@ enum litest_device_type {
 	LITEST_ELANTECH_TOUCHPAD,
 	LITEST_GENERIC_PRESSUREPAD,
 	LITEST_MAGIC_TRACKPAD,
+	LITEST_PANASONIC_CF_SV1,
 	LITEST_SYNAPTICS_CLICKPAD_X220,
 	LITEST_SYNAPTICS_HOVER_SEMI_MT,
 	LITEST_SYNAPTICS_I2C,
@@ -585,6 +586,7 @@ enum litest_device_type {
 #define LITEST_FORCED_PROXOUT	bit(32)
 #define LITEST_PRECALIBRATED	bit(33)
 #define LITEST_DIAL		bit(34)
+#define LITEST_CIRCULAR_TOUCHPAD	bit(35)
 
 /* this is a semi-mt device, so we keep track of the touches that the tests
  * send and modify them so that the first touch is always slot 0 and sends
@@ -1361,6 +1363,7 @@ _litest_timeout(struct libinput *li, const char *func, int lineno, int millis);
 #define litest_timeout_debounce(li_) litest_timeout(li_, 30)
 #define litest_timeout_softbuttons(li_) litest_timeout(li_, 300)
 #define litest_timeout_buttonscroll(li_) litest_timeout(li_, 300)
+#define litest_timeout_scroll_button_lock_grace(li_) litest_timeout(li_, 600)
 #define litest_timeout_wheel_scroll(li_) litest_timeout(li_, 600)
 #define litest_timeout_edgescroll(li_) litest_timeout(li_, 300)
 #define litest_timeout_finger_switch(li_) litest_timeout(li_, 140)
@@ -1568,6 +1571,22 @@ litest_enable_edge_scroll(struct litest_device *dev)
 	libinput_device_config_scroll_set_natural_scroll_enabled(device, 0);
 }
 
+static inline void
+litest_enable_circular_scroll(struct litest_device *dev)
+{
+	enum libinput_config_status status, expected;
+	struct libinput_device *device = dev->libinput_device;
+
+	status = libinput_device_config_scroll_set_method(
+		device,
+		LIBINPUT_CONFIG_SCROLL_CIRCULAR);
+
+	expected = LIBINPUT_CONFIG_STATUS_SUCCESS;
+	litest_assert_int_eq(status, expected);
+
+	libinput_device_config_scroll_set_natural_scroll_enabled(device, 0);
+}
+
 static inline bool
 litest_has_clickfinger(struct litest_device *dev)
 {
@@ -1767,8 +1786,7 @@ litest_touchpad_is_external(struct litest_device *dev)
 		return true;
 
 	udev_device = libinput_device_get_udev_device(dev->libinput_device);
-	prop = udev_device_get_property_value(udev_device,
-					      "ID_INPUT_TOUCHPAD_INTEGRATION");
+	prop = udev_device_get_property_value(udev_device, "ID_INTEGRATION");
 	is_external = prop && streq(prop, "external");
 	udev_device_unref(udev_device);
 

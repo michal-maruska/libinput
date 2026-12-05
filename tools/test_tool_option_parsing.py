@@ -23,11 +23,11 @@
 # FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 # DEALINGS IN THE SOFTWARE.
 
+import logging
 import os
 import resource
-import sys
 import subprocess
-import logging
+import sys
 
 try:
     import pytest
@@ -39,7 +39,7 @@ except ImportError:
 logger = logging.getLogger("test")
 logger.setLevel(logging.DEBUG)
 
-if "@DISABLE_WARNING@" != "yes":
+if "@DISABLE_WARNING@" != "yes":  # noqa: PLR0133
     print("This is the source file, run the one in the meson builddir instead")
     sys.exit(1)
 
@@ -49,10 +49,10 @@ def _disable_coredump():
 
 
 def run_command(args):
-    logger.debug("run command: {}".format(" ".join(args)))
+    logger.debug(f"run command: {' '.join(args)}")
     with subprocess.Popen(
         args,
-        preexec_fn=_disable_coredump,
+        preexec_fn=_disable_coredump,  # noqa: PLW1509
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as p:
@@ -66,7 +66,7 @@ def run_command(args):
         return p.returncode, stdout.decode("UTF-8"), stderr.decode("UTF-8")
 
 
-class LibinputTool(object):
+class LibinputTool:
     libinput_tool = "libinput"
     subtool = None
 
@@ -117,7 +117,7 @@ class LibinputDebugGui(LibinputTool):
         assert subtool == "debug-gui"
         super().__init__(subtool)
 
-        debug_gui_enabled = "@MESON_ENABLED_DEBUG_GUI@" == "True"
+        debug_gui_enabled = "@MESON_ENABLED_DEBUG_GUI@".lower() == "true"
         if not debug_gui_enabled:
             pytest.skip()
 
@@ -211,15 +211,22 @@ options = {
         "left-handed",
         "dwt",
         "dwtp",
+        "scroll-button-lock",
+        "plugins",
     ],
     # options with distinct values
     "enums": {
         "set-click-method": ["none", "clickfinger", "buttonareas"],
-        "set-scroll-method": ["none", "twofinger", "edge", "button"],
-        "set-profile": ["adaptive", "flat"],
+        "set-scroll-method": ["none", "twofinger", "edge", "button", "circular"],
+        "set-profile": ["adaptive", "flat", "custom"],
         "set-tap-map": ["lrm", "lmr"],
         "set-clickfinger-map": ["lrm", "lmr"],
         "enable-drag-lock": ["sticky", "timeout"],
+        "set-sendevents": ["disabled", "enabled", "disabled-on-external-mouse"],
+        "enable-3fg-drag": ["3fg", "4fg", "disabled"],
+        "set-eraser-button-mode": ["default", "button"],
+        "set-eraser-button-button": ["BTN_STYLUS", "BTN_STYLUS2", "BTN_STYLUS3"],
+        "set-custom-type": ["fallback", "motion", "scroll"],
     },
     # options with a range (and increment)
     "ranges": {
@@ -232,22 +239,22 @@ options = {
 # Options that allow for glob patterns
 @pytest.mark.parametrize("option", options["pattern"])
 def test_options_pattern(libinput_debug_tool, option):
-    libinput_debug_tool.run_command_success(["--disable-{}".format(option), "*"])
-    libinput_debug_tool.run_command_success(["--disable-{}".format(option), "abc*"])
+    libinput_debug_tool.run_command_success([f"--disable-{option}", "*"])
+    libinput_debug_tool.run_command_success([f"--disable-{option}", "abc*"])
 
 
 @pytest.mark.parametrize("option", options["enable-disable"])
 def test_options_enable_disable(libinput_debug_tool, option):
-    libinput_debug_tool.run_command_success(["--enable-{}".format(option)])
-    libinput_debug_tool.run_command_success(["--disable-{}".format(option)])
+    libinput_debug_tool.run_command_success([f"--enable-{option}"])
+    libinput_debug_tool.run_command_success([f"--disable-{option}"])
 
 
 @pytest.mark.parametrize("option", options["enums"].items())
 def test_options_enums(libinput_debug_tool, option):
     name, values = option
     for v in values:
-        libinput_debug_tool.run_command_success(["--{}".format(name), v])
-        libinput_debug_tool.run_command_success(["--{}={}".format(name, v)])
+        libinput_debug_tool.run_command_success([f"--{name}", v])
+        libinput_debug_tool.run_command_success([f"--{name}={v}"])
 
 
 @pytest.mark.parametrize("option", options["ranges"].items())
@@ -256,11 +263,11 @@ def test_options_ranges(libinput_debug_tool, option):
     minimum, maximum, step = values
     value = minimum
     while value < maximum:
-        libinput_debug_tool.run_command_success(["--{}".format(name), str(value)])
-        libinput_debug_tool.run_command_success(["--{}={}".format(name, value)])
+        libinput_debug_tool.run_command_success([f"--{name}", str(value)])
+        libinput_debug_tool.run_command_success([f"--{name}={value}"])
         value += step
-    libinput_debug_tool.run_command_success(["--{}".format(name), str(maximum)])
-    libinput_debug_tool.run_command_success(["--{}={}".format(name, maximum)])
+    libinput_debug_tool.run_command_success([f"--{name}", str(maximum)])
+    libinput_debug_tool.run_command_success([f"--{name}={maximum}"])
 
 
 def test_apply_to(libinput_debug_tool):
@@ -270,12 +277,68 @@ def test_apply_to(libinput_debug_tool):
     libinput_debug_tool.run_command_success(["--apply-to", "any"])
 
 
+def test_set_scroll_button(libinput_debug_tool):
+    libinput_debug_tool.run_command_missing_arg(["--set-scroll-button"])
+    libinput_debug_tool.run_command_success(["--set-scroll-button", "BTN_LEFT"])
+    libinput_debug_tool.run_command_success(["--set-scroll-button=BTN_RIGHT"])
+
+
+def test_set_custom_points(libinput_debug_tool):
+    libinput_debug_tool.run_command_missing_arg(["--set-custom-points"])
+    libinput_debug_tool.run_command_success(["--set-custom-points", "0.0;1.0"])
+    libinput_debug_tool.run_command_success(["--set-custom-points=0.0;0.5;1.0"])
+
+
+def test_set_custom_step(libinput_debug_tool):
+    libinput_debug_tool.run_command_missing_arg(["--set-custom-step"])
+    libinput_debug_tool.run_command_success(["--set-custom-step", "0.5"])
+    libinput_debug_tool.run_command_success(["--set-custom-step=1.0"])
+
+
+def test_set_pressure_range(libinput_debug_tool):
+    libinput_debug_tool.run_command_missing_arg(["--set-pressure-range"])
+    libinput_debug_tool.run_command_success(["--set-pressure-range", "0.1:0.9"])
+    libinput_debug_tool.run_command_success(["--set-pressure-range=0.2:0.8"])
+
+
+def test_set_calibration(libinput_debug_tool):
+    libinput_debug_tool.run_command_missing_arg(["--set-calibration"])
+    libinput_debug_tool.run_command_success(
+        ["--set-calibration", "1.0 0.0 0.0 0.0 1.0 0.0"]
+    )
+
+
+def test_set_area(libinput_debug_tool):
+    libinput_debug_tool.run_command_missing_arg(["--set-area"])
+    libinput_debug_tool.run_command_success(["--set-area", "0.0/0.0 1.0/1.0"])
+
+
+def test_set_plugin_path(libinput_debug_tool):
+    libinput_debug_tool.run_command_missing_arg(["--set-plugin-path"])
+    libinput_debug_tool.run_command_success(["--set-plugin-path", "/usr/lib/libinput"])
+    libinput_debug_tool.run_command_success(
+        ["--set-plugin-path=/usr/lib/libinput:/usr/local/lib/libinput"]
+    )
+
+
 @pytest.mark.parametrize(
     "args",
     [["--verbose"], ["--quiet"], ["--verbose", "--quiet"], ["--quiet", "--verbose"]],
 )
 def test_debug_events_verbose_quiet(libinput_debug_events, args):
     libinput_debug_events.run_command_success(args)
+
+
+def test_debug_events_compress_motion_events(libinput_debug_events):
+    libinput_debug_events.run_command_success(["--compress-motion-events"])
+
+
+def test_debug_events_grab(libinput_debug_events):
+    libinput_debug_events.run_command_success(["--grab"])
+
+
+def test_debug_gui_grab(libinput_debug_gui):
+    libinput_debug_gui.run_command_success(["--grab"])
 
 
 @pytest.mark.parametrize("arg", ["--banana", "--foo", "--version"])
@@ -312,7 +375,15 @@ def test_libinput_debug_gui_verbose(libinput_debug_gui):
 
 
 @pytest.mark.parametrize(
-    "arg", ["--help", "--show-keycodes", "--with-libinput", "--with-hidraw"]
+    "arg",
+    [
+        "--help",
+        "--show-keycodes",
+        "--with-libinput",
+        "--with-hidraw",
+        "--grab",
+        "--no-events",
+    ],
 )
 def test_libinput_record_args(libinput_record, arg):
     libinput_record.run_command_success([arg])
@@ -336,7 +407,7 @@ def test_libinput_record_all(libinput_record, recording):
 def test_libinput_record_outfile(libinput_record, recording):
     libinput_record.run_command_success(["-o", recording])
     libinput_record.run_command_success(["--output-file", recording])
-    libinput_record.run_command_success(["--output-file={}".format(recording)])
+    libinput_record.run_command_success([f"--output-file={recording}"])
 
 
 def test_libinput_record_single(libinput_record, recording):
@@ -364,6 +435,10 @@ def test_libinput_record_autorestart(libinput_record, recording):
     libinput_record.run_command_success(["-o", recording, "--autorestart=2"])
 
 
+def test_libinput_record_no_events_autorestart(libinput_record):
+    libinput_record.run_command_invalid(["--no-events", "--autorestart=2"])
+
+
 def main():
     args = ["-m", "pytest"]
     try:
@@ -373,13 +448,12 @@ def main():
         args += ["-n", ncores]
     except ImportError:
         logger.info("python-xdist missing, this test will be slow")
-        pass
 
     args += ["@MESON_BUILD_ROOT@"]
 
     os.environ["LIBINPUT_RUNNING_TEST_SUITE"] = "1"
 
-    return subprocess.run([sys.executable] + args).returncode
+    return subprocess.run([sys.executable] + args, check=False).returncode
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ stringbuf_init(struct stringbuf *b)
 {
 	b->len = 0;
 	b->sz = 64;
-	b->data = calloc(1, b->sz);
+	b->data = zalloc(b->sz);
 }
 
 static inline bool
@@ -53,8 +53,7 @@ stringbuf_is_empty(struct stringbuf *b)
 static inline void
 stringbuf_reset(struct stringbuf *b)
 {
-	free(b->data);
-	b->data = NULL;
+	free_clear(&b->data);
 	b->sz = 0;
 	b->len = 0;
 }
@@ -62,7 +61,7 @@ stringbuf_reset(struct stringbuf *b)
 static inline struct stringbuf *
 stringbuf_new(void)
 {
-	struct stringbuf *b = calloc(1, sizeof(*b));
+	struct stringbuf *b = zalloc(sizeof(*b));
 	stringbuf_init(b);
 	return b;
 }
@@ -121,7 +120,7 @@ stringbuf_ensure_space(struct stringbuf *b, size_t sz)
 }
 
 /**
- * Append the the data from the fd to the string buffer.
+ * Append the data from the fd to the string buffer.
  */
 static inline int
 stringbuf_append_from_fd(struct stringbuf *b, int fd, size_t maxlen)

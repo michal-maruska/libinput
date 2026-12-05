@@ -1230,6 +1230,236 @@ START_TEST(touchpad_edge_scroll_into_area)
 }
 END_TEST
 
+START_TEST(touchpad_circular_scroll_method_default)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput_device *device = dev->libinput_device;
+	enum libinput_config_scroll_method method;
+
+	method = libinput_device_config_scroll_get_default_method(device);
+	litest_assert_enum_eq(method, LIBINPUT_CONFIG_SCROLL_CIRCULAR);
+
+	method = libinput_device_config_scroll_get_method(device);
+	litest_assert_enum_eq(method, LIBINPUT_CONFIG_SCROLL_CIRCULAR);
+}
+END_TEST
+
+START_TEST(touchpad_circular_scroll_method_exclusive)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput_device *device = dev->libinput_device;
+	uint32_t methods;
+
+	methods = libinput_device_config_scroll_get_methods(device);
+	litest_assert_int_eq(methods, (uint32_t)LIBINPUT_CONFIG_SCROLL_CIRCULAR);
+}
+END_TEST
+
+/* Sum the vertical scroll values across all SCROLL_FINGER events in
+ * the queue and return the total. Asserts that at least one such
+ * event was present, and that any legacy POINTER_AXIS events in the
+ * queue carry the FINGER axis source (getting that wrong would
+ * regress to wheel-style scroll behaviour in legacy clients). Used
+ * by the direction tests below — we don't use litest_assert_scroll()
+ * here because that helper enforces a specific zero/end-of-sequence
+ * pattern that doesn't match the frame-paced output of circular
+ * scroll. */
+static double
+touchpad_circular_scroll_sum_vertical(struct libinput *li)
+{
+	struct libinput_event *event;
+	double total = 0.0;
+	int nevents = 0;
+
+	libinput_dispatch(li);
+	while ((event = libinput_get_event(li)) != NULL) {
+		enum libinput_event_type type = libinput_event_get_type(event);
+		struct libinput_event_pointer *p =
+			libinput_event_get_pointer_event(event);
+
+		if (type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER &&
+		    libinput_event_pointer_has_axis(
+			    p,
+			    LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
+			total += libinput_event_pointer_get_scroll_value(
+				p,
+				LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+			nevents++;
+		} else if (type == LIBINPUT_EVENT_POINTER_AXIS) {
+			litest_assert_enum_eq(libinput_event_pointer_get_axis_source(p),
+					      LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
+		}
+		libinput_event_destroy(event);
+	}
+
+	litest_assert_int_gt(nevents, 0);
+	return total;
+}
+
+enum circular_scroll_direction {
+	CIRCULAR_SCROLL_CW,
+	CIRCULAR_SCROLL_CCW,
+};
+
+START_TEST(touchpad_circular_scroll_direction)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput_device *device = dev->libinput_device;
+	struct libinput *li = dev->libinput;
+	enum circular_scroll_direction direction =
+		litest_test_param_get_i32(test_env->params, "direction");
+	bool natural = litest_test_param_get_bool(test_env->params, "natural");
+	double total;
+
+	litest_enable_circular_scroll(dev);
+	if (natural)
+		libinput_device_config_scroll_set_natural_scroll_enabled(device, 1);
+	litest_drain_events(li);
+
+	/* Quarter-circle on the ring. CW goes right edge → bottom edge
+	 * (angle increases in atan2 with y growing downward), which under
+	 * libinput's convention produces positive vertical scroll
+	 * ("scroll down"). CCW goes right → top, producing negative
+	 * ("scroll up"). Natural scroll flips the sign in either case. */
+	int end_y = (direction == CIRCULAR_SCROLL_CW) ? 90 : 10;
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 50, end_y, 10);
+	litest_touch_up(dev, 0);
+
+	total = touchpad_circular_scroll_sum_vertical(li);
+
+	bool expect_positive = (direction == CIRCULAR_SCROLL_CW) ^ natural;
+	if (expect_positive)
+		litest_assert_double_gt(total, 0.0);
+	else
+		litest_assert_double_lt(total, 0.0);
+}
+END_TEST
+
+START_TEST(touchpad_circular_scroll_inner_motion)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+
+	litest_enable_circular_scroll(dev);
+	litest_drain_events(li);
+
+	/* Drag horizontally well inside the inner disc. With ring
+	 * threshold at ~32% of pad radius, both endpoints sit ~10% from
+	 * centre — far from the ring and far from the dead zone. Intent
+	 * lock holds the touch in INNER mode for the whole drag, so we
+	 * expect pointer motion events and no scroll. */
+	litest_touch_down(dev, 0, 40, 50);
+	litest_touch_move_to(dev, 0, 40, 50, 60, 50, 10);
+	litest_touch_up(dev, 0);
+
+	litest_dispatch(li);
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+}
+END_TEST
+
+enum circular_scroll_start_zone {
+	CIRCULAR_SCROLL_START_INNER,
+	CIRCULAR_SCROLL_START_RING,
+};
+
+START_TEST(touchpad_circular_scroll_intent_lock)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	enum circular_scroll_start_zone start =
+		litest_test_param_get_i32(test_env->params, "start");
+
+	litest_enable_circular_scroll(dev);
+	litest_drain_events(li);
+
+	/* Touch starts in one zone and drags toward the other. Intent
+	 * lock commits the touch to its starting zone's mode for the
+	 * whole gesture — so an inner-start stays motion-only even after
+	 * reaching the ring, and a ring-start stays scroll-only even after
+	 * reaching the inner disc (and, since the ring→inner drag here is
+	 * purely radial, produces no scroll events either — the queue is
+	 * simply empty of motion events). */
+	int start_x = (start == CIRCULAR_SCROLL_START_INNER) ? 40 : 90;
+	int end_x = (start == CIRCULAR_SCROLL_START_INNER) ? 90 : 60;
+	litest_touch_down(dev, 0, start_x, 50);
+	litest_touch_move_to(dev, 0, start_x, 50, end_x, 50, 10);
+	litest_touch_up(dev, 0);
+
+	litest_dispatch(li);
+	if (start == CIRCULAR_SCROLL_START_INNER)
+		litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+	else
+		litest_assert_no_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+}
+END_TEST
+
+START_TEST(touchpad_circular_scroll_dead_zone)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+
+	litest_enable_circular_scroll(dev);
+	litest_drain_events(li);
+
+	/* Drag straight across the pad from right edge through dead
+	 * centre to left edge. The path is purely radial (no angular
+	 * change on either side of centre) so the gesture should not
+	 * produce any scroll output. Without the centre dead zone the
+	 * atan2 discontinuity at the origin would fabricate one huge
+	 * scroll event mid-gesture, of magnitude ~π × ring_reference_radius
+	 * device units — easily detectable by a non-empty queue. */
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 10, 50, 10);
+	litest_touch_up(dev, 0);
+
+	litest_dispatch(li);
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
+START_TEST(touchpad_circular_scroll_method_change)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput_device *device = dev->libinput_device;
+	struct libinput *li = dev->libinput;
+	enum libinput_config_status status;
+
+	litest_enable_circular_scroll(dev);
+	litest_drain_events(li);
+
+	/* Switch the method to NO_SCROLL. A ring gesture should no
+	 * longer produce scroll events; with circular scroll disabled
+	 * the ring touch falls back to ordinary pointer motion. */
+	status = libinput_device_config_scroll_set_method(
+		device,
+		LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
+	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 50, 90, 10);
+	litest_touch_up(dev, 0);
+
+	litest_dispatch(li);
+	litest_assert_no_typed_events(li, LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
+	litest_drain_events(li);
+
+	/* Switch back to CIRCULAR. The same gesture must now produce
+	 * scroll events again. */
+	status = libinput_device_config_scroll_set_method(
+		device,
+		LIBINPUT_CONFIG_SCROLL_CIRCULAR);
+	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 50, 90, 10);
+	litest_touch_up(dev, 0);
+
+	litest_dispatch(li);
+	litest_assert_only_axis_events(li, LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
+}
+END_TEST
+
 static bool
 touchpad_has_top_palm_detect_size(struct litest_device *dev)
 {
@@ -1759,6 +1989,39 @@ START_TEST(touchpad_palm_detect_tool_palm_on_off)
 	litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
 	litest_event(dev, EV_SYN, SYN_REPORT, 0);
 	litest_touch_move_to(dev, 0, 50, 40, 70, 70, 10);
+	litest_touch_up(dev, 0);
+
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+}
+END_TEST
+
+START_TEST(touchpad_palm_detect_tool_palm_stale_after_sendevents)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+
+	if (!touchpad_has_tool_palm(dev))
+		return LITEST_NOT_APPLICABLE;
+
+	/* Touch flagged as palm by the firmware */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
+	litest_event(dev, EV_SYN, SYN_REPORT, 0);
+	litest_touch_move_to(dev, 0, 50, 50, 70, 70, 10);
+	litest_drain_events(li);
+
+	/* While the device is disabled (fd closed), the kernel slot
+	 * reverts to finger - we never see that event */
+	litest_sendevents_off(dev);
+	litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+	litest_event(dev, EV_SYN, SYN_REPORT, 0);
+	litest_touch_up(dev, 0);
+	litest_sendevents_on(dev);
+	litest_drain_events(li);
+
+	/* A new finger in the same slot must not be treated as palm */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_move_to(dev, 0, 50, 50, 70, 70, 10);
 	litest_touch_up(dev, 0);
 
 	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
@@ -4448,10 +4711,9 @@ START_TEST(touchpad_dwt_edge_scroll)
 }
 END_TEST
 
-START_TEST(touchpad_dwt_edge_scroll_interrupt)
+START_TEST(touchpad_dwt_dont_interrupt_edge_scroll)
 {
 	struct litest_device *touchpad = litest_current_device();
-	struct litest_device *keyboard;
 	struct libinput *li = touchpad->libinput;
 
 	if (!has_disable_while_typing(touchpad))
@@ -4459,40 +4721,418 @@ START_TEST(touchpad_dwt_edge_scroll_interrupt)
 
 	litest_enable_edge_scroll(touchpad);
 
-	keyboard = dwt_init_paired_keyboard(li, touchpad);
+	_destroy_(litest_device) *keyboard = dwt_init_paired_keyboard(li, touchpad);
 	litest_drain_events(li);
 
-	litest_touch_down(touchpad, 0, 99, 20);
-	litest_timeout_edgescroll(li);
-	litest_touch_move_to(touchpad, 0, 99, 20, 99, 30, 10);
+	litest_log_group("Start edge scroll") {
+		litest_touch_down(touchpad, 0, 99, 20);
+		litest_timeout_edgescroll(li);
+		litest_touch_move_to(touchpad, 0, 99, 20, 99, 30, 10);
+		litest_dispatch(li);
+		litest_assert_only_axis_events(li,
+					       LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
+	}
+
+	litest_log_group("Trigger key events") {
+		litest_keyboard_key(keyboard, KEY_A, true);
+		litest_keyboard_key(keyboard, KEY_A, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_RELEASED);
+
+		litest_keyboard_key(keyboard, KEY_B, true);
+		litest_keyboard_key(keyboard, KEY_B, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_RELEASED);
+	}
+
+	litest_log_group("Continue scrolling") {
+		litest_touch_move_to(touchpad, 0, 99, 30, 99, 50, 10);
+		litest_dispatch(li);
+		litest_assert_only_axis_events(li,
+					       LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
+	}
+
+	litest_touch_up(touchpad, 0);
 	litest_dispatch(li);
-	litest_assert_only_axis_events(li, LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
+}
+END_TEST
 
-	litest_keyboard_key(keyboard, KEY_A, true);
-	litest_keyboard_key(keyboard, KEY_A, false);
-	litest_keyboard_key(keyboard, KEY_A, true);
-	litest_keyboard_key(keyboard, KEY_A, false);
+START_TEST(touchpad_dwt_dont_interrupt_gesture_swipe)
+{
+	struct litest_device *touchpad = litest_current_device();
+	struct libinput *li = touchpad->libinput;
 
-	/* scroll stop events (low and high resolution) */
-	litest_wait_for_event(li);
-	litest_assert_axis_end_sequence(li,
-					LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
-					LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
-					LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
+	if (litest_slot_count(touchpad) < 3 ||
+	    !libinput_device_has_capability(touchpad->libinput_device,
+					    LIBINPUT_DEVICE_CAP_GESTURE))
+		return LITEST_NOT_APPLICABLE;
 
-	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
+	if (!has_disable_while_typing(touchpad))
+		return LITEST_NOT_APPLICABLE;
 
-	litest_timeout_dwt_long(li);
+	_destroy_(litest_device) *keyboard = dwt_init_paired_keyboard(li, touchpad);
+	litest_drain_events(li);
 
-	/* Known bad behavior: a touch starting to edge-scroll before dwt
-	 * kicks in will stop to scroll but be recognized as normal
-	 * pointer-moving touch once the timeout expires. We'll fix that
-	 * when we need to.
+	litest_log_group("Start gesture") {
+		litest_touch_down(touchpad, 0, 40, 40);
+		litest_touch_down(touchpad, 1, 50, 40);
+		litest_touch_down(touchpad, 2, 60, 40);
+		litest_dispatch(li);
+
+		litest_touch_move_three_touches(touchpad,
+						40,
+						40,
+						50,
+						40,
+						60,
+						40,
+						20,
+						20,
+						10);
+		litest_dispatch(li);
+
+		litest_disable_hold_gestures(touchpad->libinput_device);
+
+		litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN, 3);
+		litest_drain_events_of_type(li, LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE);
+	}
+
+	litest_log_group("Trigger key events") {
+		litest_keyboard_key(keyboard, KEY_A, true);
+		litest_keyboard_key(keyboard, KEY_A, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_RELEASED);
+
+		litest_keyboard_key(keyboard, KEY_B, true);
+		litest_keyboard_key(keyboard, KEY_B, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_RELEASED);
+	}
+
+	litest_log_group("Move during dwt timeout") {
+		litest_touch_move_three_touches(touchpad,
+						60,
+						60,
+						70,
+						60,
+						80,
+						60,
+						-20,
+						-20,
+						10);
+		litest_dispatch(li);
+
+		bool have_events = false;
+		while (libinput_next_event_type(li)) {
+			litest_assert_gesture_event(li,
+						    LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE,
+						    3);
+			have_events = true;
+		}
+		litest_assert(have_events);
+	}
+
+	litest_log_group("End gesture") {
+		litest_touch_up(touchpad, 0);
+		litest_touch_up(touchpad, 1);
+		litest_touch_up(touchpad, 2);
+		litest_dispatch(li);
+
+		_destroy_(libinput_event) *event = libinput_get_event(li);
+		auto gevent = litest_is_gesture_event(event,
+						      LIBINPUT_EVENT_GESTURE_SWIPE_END,
+						      3);
+		litest_assert(!libinput_event_gesture_get_cancelled(gevent));
+	}
+}
+END_TEST
+
+START_TEST(touchpad_dwt_dont_interrupt_gesture_pinch)
+{
+	struct litest_device *touchpad = litest_current_device();
+	struct libinput *li = touchpad->libinput;
+	double x1 = 40.0, y1 = 40.0;
+	double x2 = 50.0, y2 = 50.0;
+
+	if (litest_slot_count(touchpad) < 2 ||
+	    !libinput_device_has_capability(touchpad->libinput_device,
+					    LIBINPUT_DEVICE_CAP_GESTURE))
+		return LITEST_NOT_APPLICABLE;
+
+	if (!has_disable_while_typing(touchpad))
+		return LITEST_NOT_APPLICABLE;
+
+	_destroy_(litest_device) *keyboard = dwt_init_paired_keyboard(li, touchpad);
+	litest_drain_events(li);
+
+	litest_log_group("Start gesture") {
+		litest_touch_down(touchpad, 0, x1, y1);
+		litest_touch_down(touchpad, 1, x2, y2);
+		litest_dispatch(li);
+
+		for (int i = 0; i < 10; i++) {
+			litest_push_event_frame(touchpad);
+			x1 -= 1.0;
+			y1 -= 1.0;
+			x2 += 1.0;
+			y2 += 1.0;
+			litest_touch_move(touchpad, 0, x1, y1);
+			litest_touch_move(touchpad, 1, x2, y2);
+			litest_pop_event_frame(touchpad);
+			litest_dispatch(li);
+		}
+
+		litest_disable_hold_gestures(touchpad->libinput_device);
+
+		litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_PINCH_BEGIN, 2);
+		litest_drain_events_of_type(li, LIBINPUT_EVENT_GESTURE_PINCH_UPDATE);
+	}
+
+	litest_log_group("Trigger key events") {
+		litest_keyboard_key(keyboard, KEY_A, true);
+		litest_keyboard_key(keyboard, KEY_A, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_RELEASED);
+
+		litest_keyboard_key(keyboard, KEY_B, true);
+		litest_keyboard_key(keyboard, KEY_B, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_RELEASED);
+	}
+
+	litest_log_group("Move during dwt timeout") {
+		for (int i = 0; i < 10; i++) {
+			litest_push_event_frame(touchpad);
+			x1 -= 1.0;
+			y1 -= 1.0;
+			x2 += 1.0;
+			y2 += 1.0;
+			litest_touch_move(touchpad, 0, x1, y1);
+			litest_touch_move(touchpad, 1, x2, y2);
+			litest_pop_event_frame(touchpad);
+			litest_dispatch(li);
+		}
+		litest_dispatch(li);
+
+		bool have_events = false;
+		while (libinput_next_event_type(li)) {
+			litest_assert_gesture_event(li,
+						    LIBINPUT_EVENT_GESTURE_PINCH_UPDATE,
+						    2);
+			have_events = true;
+		}
+		litest_assert(have_events);
+	}
+
+	litest_log_group("End gesture") {
+		litest_touch_up(touchpad, 0);
+		litest_touch_up(touchpad, 1);
+		litest_dispatch(li);
+
+		_destroy_(libinput_event) *event = libinput_get_event(li);
+		auto gevent = litest_is_gesture_event(event,
+						      LIBINPUT_EVENT_GESTURE_PINCH_END,
+						      2);
+		litest_assert(!libinput_event_gesture_get_cancelled(gevent));
+	}
+}
+END_TEST
+
+START_TEST(touchpad_dwt_dont_interrupt_tap_drag)
+{
+	struct litest_device *touchpad = litest_current_device();
+	struct libinput *li = touchpad->libinput;
+
+	if (!has_disable_while_typing(touchpad))
+		return LITEST_NOT_APPLICABLE;
+
+	_destroy_(litest_device) *keyboard = dwt_init_paired_keyboard(li, touchpad);
+	litest_enable_tap(touchpad->libinput_device);
+	litest_disable_drag_lock(touchpad->libinput_device);
+	litest_disable_hold_gestures(touchpad->libinput_device);
+	litest_drain_events(li);
+
+	litest_log_group("Tap and finger down again") {
+		litest_touch_down(touchpad, 0, 50, 50);
+		litest_touch_up(touchpad, 0);
+
+		/* Touch down again to start tap-drag */
+		litest_touch_down(touchpad, 0, 50, 50);
+		litest_touch_move_to(touchpad, 0, 50, 50, 70, 50, 10);
+		litest_dispatch(li);
+
+		litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+	}
+
+	litest_log_group("Trigger key events") {
+		litest_keyboard_key(keyboard, KEY_A, true);
+		litest_keyboard_key(keyboard, KEY_A, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_A, LIBINPUT_KEY_STATE_RELEASED);
+
+		litest_keyboard_key(keyboard, KEY_B, true);
+		litest_keyboard_key(keyboard, KEY_B, false);
+		litest_dispatch(li);
+
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_PRESSED);
+		litest_assert_key_event(li, KEY_B, LIBINPUT_KEY_STATE_RELEASED);
+	}
+
+	litest_log_group("Pointer motion events") {
+		litest_touch_move_to(touchpad, 0, 70, 50, 50, 70, 10);
+		litest_dispatch(li);
+		litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+	}
+
+	litest_touch_up(touchpad, 0);
+	litest_dispatch(li);
+	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_RELEASED);
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
+START_TEST(touchpad_dwt_dont_interrupt_buttons)
+{
+	struct litest_device *touchpad = litest_current_device();
+	struct libinput *li = touchpad->libinput;
+
+	if (!has_disable_while_typing(touchpad))
+		return LITEST_NOT_APPLICABLE;
+
+	_destroy_(litest_device) *keyboard = dwt_init_paired_keyboard(li, touchpad);
+	litest_disable_tap(touchpad->libinput_device);
+	litest_disable_hold_gestures(touchpad->libinput_device);
+	litest_drain_events(li);
+
+	litest_log_group("Press button") {
+		litest_touch_down(touchpad, 0, 50, 50);
+		litest_button_click(touchpad, BTN_LEFT, true);
+		litest_touch_move_to(touchpad, 0, 50, 50, 55, 50, 5);
+		litest_dispatch(li);
+		/* middle button emulation may delay the button event,
+		 * wait for the timeout to fire before draining */
+		litest_timeout_middlebutton(li);
+		litest_drain_events(li);
+	}
+
+	litest_log_group("Trigger key events") {
+		litest_keyboard_key(keyboard, KEY_A, true);
+		litest_keyboard_key(keyboard, KEY_A, false);
+		litest_dispatch(li);
+		litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
+	}
+
+	litest_log_group("Move while button held") {
+		litest_touch_move_to(touchpad, 0, 55, 50, 70, 50, 10);
+		litest_dispatch(li);
+		litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+	}
+
+	litest_button_click(touchpad, BTN_LEFT, false);
+	litest_touch_up(touchpad, 0);
+	litest_dispatch(li);
+}
+END_TEST
+
+START_TEST(touchpad_dwt_dont_interrupt_pointer_motion)
+{
+	struct litest_device *touchpad = litest_current_device();
+	struct libinput *li = touchpad->libinput;
+
+	if (!has_disable_while_typing(touchpad))
+		return LITEST_NOT_APPLICABLE;
+
+	_destroy_(litest_device) *keyboard = dwt_init_paired_keyboard(li, touchpad);
+	litest_disable_tap(touchpad->libinput_device);
+	litest_disable_hold_gestures(touchpad->libinput_device);
+	litest_drain_events(li);
+
+	/* Start moving the pointer - move enough to exceed 20mm
+	 * cumulative distance. The movement needs to span most of the
+	 * touchpad width to ensure >20mm on all test devices.
 	 */
-	litest_touch_move_to(touchpad, 0, 99, 30, 99, 80, 10);
+	litest_touch_down(touchpad, 0, 10, 50);
+	litest_touch_move_to(touchpad, 0, 10, 50, 80, 50, 40);
+	litest_dispatch(li);
 	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
 
-	litest_device_destroy(keyboard);
+	/* Wait more than 500ms to exceed the time threshold */
+	litest_timeout(li, 600);
+
+	/* Move a bit more to generate new events */
+	litest_touch_move_to(touchpad, 0, 80, 50, 85, 50, 5);
+	litest_dispatch(li);
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+
+	/* Press a key - should NOT trigger DWT because the touch
+	 * has been moving for >500ms and >20mm cumulative distance
+	 */
+	litest_keyboard_key(keyboard, KEY_A, true);
+	litest_keyboard_key(keyboard, KEY_A, false);
+	litest_dispatch(li);
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
+
+	/* Continue moving - should still produce motion events */
+	litest_touch_move_to(touchpad, 0, 85, 50, 90, 50, 10);
+	litest_dispatch(li);
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+
+	litest_touch_up(touchpad, 0);
+	litest_dispatch(li);
+}
+END_TEST
+
+START_TEST(touchpad_dwt_pointer_motion_short_no_protect)
+{
+	struct litest_device *touchpad = litest_current_device();
+	struct libinput *li = touchpad->libinput;
+
+	if (!has_disable_while_typing(touchpad))
+		return LITEST_NOT_APPLICABLE;
+
+	_destroy_(litest_device) *keyboard = dwt_init_paired_keyboard(li, touchpad);
+	litest_disable_tap(touchpad->libinput_device);
+	litest_disable_hold_gestures(touchpad->libinput_device);
+	litest_drain_events(li);
+
+	/* Move the pointer but not enough cumulative distance to
+	 * exceed 20mm
+	 */
+	litest_touch_down(touchpad, 0, 50, 50);
+	litest_touch_move_to(touchpad, 0, 50, 50, 55, 50, 5);
+	litest_dispatch(li);
+	litest_drain_events(li);
+
+	/* Wait more than 500ms */
+	litest_timeout(li, 600);
+
+	/* Press a key - should trigger DWT because the touch hasn't
+	 * moved far enough (< 20mm)
+	 */
+	litest_keyboard_key(keyboard, KEY_A, true);
+	litest_keyboard_key(keyboard, KEY_A, false);
+	litest_dispatch(li);
+
+	/* Touch should now be blocked by DWT */
+	litest_touch_move_to(touchpad, 0, 55, 50, 70, 50, 10);
+	litest_touch_up(touchpad, 0);
+
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
 }
 END_TEST
 
@@ -7102,22 +7742,41 @@ TEST_COLLECTION(touchpad)
 	litest_add(touchpad_scroll_natural_defaults, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_scroll_natural_enable_config, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_scroll_natural_2fg, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
-	litest_add(touchpad_scroll_natural_edge, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
-	litest_add(touchpad_scroll_defaults, LITEST_TOUCHPAD, LITEST_ANY);
-	litest_add(touchpad_edge_scroll_vert, LITEST_TOUCHPAD, LITEST_ANY);
-	litest_add(touchpad_edge_scroll_horiz, LITEST_TOUCHPAD, LITEST_CLICKPAD);
+	litest_add(touchpad_scroll_natural_edge, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_scroll_defaults, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_edge_scroll_vert, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_edge_scroll_horiz, LITEST_TOUCHPAD, LITEST_CLICKPAD | LITEST_CIRCULAR_TOUCHPAD);
 	litest_add(touchpad_edge_scroll_horiz_clickpad, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_edge_scroll_no_horiz, LITEST_TOUCHPAD, LITEST_CLICKPAD);
-	litest_add(touchpad_edge_scroll_no_motion, LITEST_TOUCHPAD, LITEST_ANY);
-	litest_add(touchpad_edge_scroll_no_edge_after_motion, LITEST_TOUCHPAD, LITEST_ANY);
-	litest_add(touchpad_edge_scroll_timeout, LITEST_TOUCHPAD, LITEST_ANY);
-	litest_add(touchpad_edge_scroll_source, LITEST_TOUCHPAD, LITEST_ANY);
-	litest_add(touchpad_edge_scroll_no_2fg, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
+	litest_add(touchpad_edge_scroll_no_motion, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_edge_scroll_no_edge_after_motion, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_edge_scroll_timeout, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_edge_scroll_source, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_edge_scroll_no_2fg, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH | LITEST_CIRCULAR_TOUCHPAD);
 	litest_add(touchpad_edge_scroll_into_buttonareas, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_edge_scroll_within_buttonareas, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_edge_scroll_buttonareas_click_stops_scroll, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_edge_scroll_clickfinger_click_stops_scroll, LITEST_CLICKPAD, LITEST_ANY);
-	litest_add(touchpad_edge_scroll_into_area, LITEST_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_edge_scroll_into_area, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+
+	litest_add(touchpad_circular_scroll_method_default, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_circular_scroll_method_exclusive, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_with_parameters(params,
+			       "direction", 'I', 2,
+			       litest_named_i32(CIRCULAR_SCROLL_CW, "cw"),
+			       litest_named_i32(CIRCULAR_SCROLL_CCW, "ccw"),
+			       "natural", 'b') {
+		litest_add_parametrized(touchpad_circular_scroll_direction, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY, params);
+	}
+	litest_add(touchpad_circular_scroll_inner_motion, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_with_parameters(params,
+			       "start", 'I', 2,
+			       litest_named_i32(CIRCULAR_SCROLL_START_INNER, "inner"),
+			       litest_named_i32(CIRCULAR_SCROLL_START_RING, "ring")) {
+		litest_add_parametrized(touchpad_circular_scroll_intent_lock, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY, params);
+	}
+	litest_add(touchpad_circular_scroll_dead_zone, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_circular_scroll_method_change, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
 
 	litest_add(touchpad_left_handed, LITEST_TOUCHPAD|LITEST_BUTTON, LITEST_CLICKPAD);
 	litest_add_for_device(touchpad_left_handed_appletouch, LITEST_APPLETOUCH);
@@ -7127,7 +7786,7 @@ TEST_COLLECTION(touchpad)
 	litest_add(touchpad_left_handed_tapping_2fg, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_left_handed_delayed, LITEST_TOUCHPAD|LITEST_BUTTON, LITEST_CLICKPAD);
 	litest_add(touchpad_left_handed_clickpad_delayed, LITEST_CLICKPAD, LITEST_APPLE_CLICKPAD);
-	litest_add(touchpad_left_handed_rotation, LITEST_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_left_handed_rotation, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
 
 	/* Semi-MT hover tests aren't generic, they only work on this device and
 	 * ignore the semi-mt capability (it doesn't matter for the tests) */
@@ -7161,11 +7820,11 @@ TEST_COLLECTION(touchpad)
 	litest_with_parameters(params, "fingers", 'i', 5, 1, 2, 3, 4, 5) {
 		litest_add_parametrized(touchpad_fingers_down_before_init, LITEST_TOUCHPAD, LITEST_ANY, params);
 	}
-	litest_add(touchpad_state_after_syn_dropped_2fg_change, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
+	litest_add(touchpad_state_after_syn_dropped_2fg_change, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH | LITEST_CIRCULAR_TOUCHPAD);
 
 	litest_add(touchpad_thumb_lower_area_movement, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_thumb_lower_area_movement_rethumb, LITEST_CLICKPAD, LITEST_ANY);
-	litest_add(touchpad_thumb_speed_empty_slots, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
+	litest_add(touchpad_thumb_speed_empty_slots, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH | LITEST_CIRCULAR_TOUCHPAD);
 	litest_add(touchpad_thumb_area_clickfinger, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_thumb_area_btnarea, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_thumb_no_doublethumb, LITEST_CLICKPAD, LITEST_ANY);
@@ -7249,8 +7908,14 @@ TEST_COLLECTION(touchpad_dwt)
 	litest_add(touchpad_dwt_tap, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_dwt_tap_drag, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_dwt_click, LITEST_TOUCHPAD, LITEST_ANY);
-	litest_add(touchpad_dwt_edge_scroll, LITEST_TOUCHPAD, LITEST_CLICKPAD);
-	litest_add(touchpad_dwt_edge_scroll_interrupt, LITEST_TOUCHPAD, LITEST_CLICKPAD);
+	litest_add(touchpad_dwt_edge_scroll, LITEST_TOUCHPAD, LITEST_CLICKPAD | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_dwt_dont_interrupt_edge_scroll, LITEST_TOUCHPAD, LITEST_CLICKPAD | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_dwt_dont_interrupt_gesture_swipe, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
+	litest_add(touchpad_dwt_dont_interrupt_gesture_pinch, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
+	litest_add(touchpad_dwt_dont_interrupt_tap_drag, LITEST_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_dwt_dont_interrupt_buttons, LITEST_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_dwt_dont_interrupt_pointer_motion, LITEST_TOUCHPAD, LITEST_ANY | LITEST_CIRCULAR_TOUCHPAD);
+	litest_add(touchpad_dwt_pointer_motion_short_no_protect, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_dwt_config_default_timeout, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_dwt_config_default_on, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_dwt_config_default_off, LITEST_ANY, LITEST_TOUCHPAD);
@@ -7301,6 +7966,7 @@ TEST_COLLECTION(touchpad_palm)
 	litest_add(touchpad_palm_detect_both_edges, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm_on_off, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
+	litest_add(touchpad_palm_detect_tool_palm_stale_after_sendevents, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm_tap, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm_tap_after, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 

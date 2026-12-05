@@ -168,7 +168,7 @@ lua_push_evdev_device(lua_State *L,
 	lua_device->bustype = libinput_device_get_id_bustype(device);
 	lua_device->vid = libinput_device_get_id_vendor(device);
 	lua_device->pid = libinput_device_get_id_product(device);
-	lua_device->name = strdup(libinput_device_get_name(device));
+	lua_device->name = safe_strdup(libinput_device_get_name(device));
 	lua_device->device_removed_refid = LUA_NOREF;
 	lua_device->frame_refid = LUA_NOREF;
 	list_init(&lua_device->udev_properties_list);
@@ -375,8 +375,7 @@ remove_device(struct libinput_lua_plugin *plugin, EvdevDevice *evdev)
 	list_for_each_safe(prop, &evdev->udev_properties_list, link) {
 		udev_property_destroy(prop);
 	}
-	free(evdev->name);
-	evdev->name = NULL;
+	free_clear(&evdev->name);
 	evdev->device = libinput_device_unref(evdev->device);
 
 	/* This device no longer exists but our lua code may have a

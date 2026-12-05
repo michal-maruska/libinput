@@ -282,6 +282,8 @@ safe_atod(const char *str, double *val)
 		case '+':
 		case '-':
 		case '.':
+		case 'e':
+		case 'E':
 			break;
 		default:
 			return false;
@@ -295,7 +297,11 @@ safe_atod(const char *str, double *val)
 		return false;
 
 	errno = 0;
+#if !defined(__NetBSD__) && !defined(__OpenBSD__)
 	v = strtod_l(str, &endptr, c_locale);
+#else
+	v = strtod(str, &endptr);
+#endif
 	freelocale(c_locale);
 #else
 	/* No locale support in provided libc, assume it already uses '.' */
@@ -566,7 +572,7 @@ str_sanitize(const char *str)
 		}
 	}
 	if (!needs_sanitization)
-		return strdup(str);
+		return strndup(str, slen);
 
 	char *sanitized = zalloc(2 * slen + 1);
 	const char *src = str;

@@ -24,7 +24,7 @@
 #include "config.h"
 
 /* This has the hallmarks of a library to make it re-usable from the tests
- * and from the list-quirks tool. It doesn't have all of the features from a
+ * and from the quirks list tool. It doesn't have all of the features from a
  * library you'd expect though
  */
 
@@ -256,6 +256,8 @@ quirk_get_name(enum quirk q)
 		return "ModelBouncingKeys";
 	case QUIRK_MODEL_CHROMEBOOK:
 		return "ModelChromebook";
+	case QUIRK_MODEL_CIRCULAR_TOUCHPAD:
+		return "ModelCircularTouchpad";
 	case QUIRK_MODEL_CLEVO_W740SU:
 		return "ModelClevoW740SU";
 	case QUIRK_MODEL_DELL_CANVAS_TOTEM:

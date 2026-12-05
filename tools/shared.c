@@ -146,7 +146,6 @@ tools_init_options(struct tools_options *options)
 	options->area.y2 = 1.0;
 	options->sendevents = LIBINPUT_CONFIG_SEND_EVENTS_ENABLED;
 	options->eraser_button_mode = LIBINPUT_CONFIG_ERASER_BUTTON_DEFAULT;
-	options->eraser_button_button = BTN_STYLUS;
 	options->eraser_button_button = 0;
 }
 
@@ -275,6 +274,8 @@ tools_parse_option(int option, const char *optarg, struct tools_options *options
 			options->scroll_method = LIBINPUT_CONFIG_SCROLL_EDGE;
 		} else if (streq(optarg, "button")) {
 			options->scroll_method = LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN;
+		} else if (streq(optarg, "circular")) {
+			options->scroll_method = LIBINPUT_CONFIG_SCROLL_CIRCULAR;
 		} else {
 			return 1;
 		}
@@ -298,7 +299,8 @@ tools_parse_option(int option, const char *optarg, struct tools_options *options
 	case OPT_SPEED:
 		if (!optarg)
 			return 1;
-		options->speed = atof(optarg);
+		if (!safe_atod(optarg, &options->speed))
+			return 1;
 		break;
 	case OPT_PROFILE:
 		if (!optarg)

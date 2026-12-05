@@ -1,5 +1,5 @@
 project('libinput', 'c',
-	version : '1.31.3',
+	version : '1.32.0',
 	license : 'MIT/Expat',
 	default_options : [ 'c_std=gnu99', 'warning_level=2' ],
 	meson_version : '>= 0.64.0')
@@ -435,6 +435,7 @@ src_libinput = src_libfilter + [
 	'src/evdev-mt-touchpad-tap.c',
 	'src/evdev-mt-touchpad-thumb.c',
 	'src/evdev-mt-touchpad-buttons.c',
+	'src/evdev-mt-touchpad-circular-scroll.c',
 	'src/evdev-mt-touchpad-edge-scroll.c',
 	'src/evdev-mt-touchpad-gestures.c',
 	'src/evdev-tablet.c',
@@ -766,7 +767,7 @@ executable('ptraccel-debug',
 if is_debug_build
 	config_tool_option_test = configuration_data()
 	config_tool_option_test.set('DISABLE_WARNING', 'yes')
-	config_tool_option_test.set('MESON_ENABLED_DEBUG_GUI', get_option('debug-gui'))
+	config_tool_option_test.set('MESON_ENABLED_DEBUG_GUI', get_option('debug-gui').to_string())
 	config_tool_option_test.set('MESON_BUILD_ROOT', meson.current_build_dir())
 	config_tool_option_test.set('TOOL_PATH', libinput_tool.full_path())
 	tool_option_test = configure_file(input: 'tools/test_tool_option_parsing.py',
@@ -913,6 +914,7 @@ if get_option('tests')
 		'test/litest-device-logitech-trackball.c',
 		'test/litest-device-nexus4-touch-screen.c',
 		'test/litest-device-magic-trackpad.c',
+		'test/litest-device-panasonic-cf-sv1.c',
 		'test/litest-device-mouse.c',
 		'test/litest-device-mouse-wheel-tilt.c',
 		'test/litest-device-mouse-wheel-hires-disabled.c',
