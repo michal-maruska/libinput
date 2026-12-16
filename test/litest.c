@@ -2839,6 +2839,15 @@ litest_touch_move_extended(struct litest_device *d,
 }
 
 void
+litest_touch_wobble(struct litest_device *d, unsigned int slot, double x, double y)
+{
+	for (int i = 0; i < 3; i++) {
+		litest_touch_move(d, slot, x + 1, y);
+		litest_touch_move(d, slot, x, y);
+	}
+}
+
+void
 litest_touch_move_to(struct litest_device *d,
 		     unsigned int slot,
 		     double x_from,
@@ -3335,6 +3344,9 @@ litest_switch_action(struct litest_device *dev,
 		break;
 	case LIBINPUT_SWITCH_KEYPAD_SLIDE:
 		code = SW_KEYPAD_SLIDE;
+		break;
+	case LIBINPUT_SWITCH_CAMERA_LENS_COVER:
+		code = SW_CAMERA_LENS_COVER;
 		break;
 	default:
 		litest_abort_msg("Invalid switch %d", sw);
@@ -3840,7 +3852,10 @@ _litest_assert_event_type_not_one_of(struct libinput_event *event,
 }
 
 void
-_litest_assert_empty_queue(struct libinput *li, const char *func, int line)
+_litest_assert_empty_queue(struct libinput *li,
+			   const char *file,
+			   const char *func,
+			   int line)
 {
 	bool empty_queue = true;
 	struct libinput_event *event;
@@ -3855,7 +3870,7 @@ _litest_assert_empty_queue(struct libinput *li, const char *func, int line)
 		libinput_dispatch(li);
 	}
 
-	litest_assert(empty_queue);
+	litest_assert_at(empty_queue, file, line, func);
 }
 
 static struct libevdev_uinput *

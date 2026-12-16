@@ -178,7 +178,19 @@ evdev_pointer_notify_physical_button(struct evdev_device *device,
 	evdev_pointer_notify_button(device, time, button, state);
 }
 
+/* Commit left-handed and scroll method changes that were deferred
+ * because a button was down */
 static void
+evdev_pointer_commit_deferred_config(struct evdev_device *device)
+{
+	if (device->left_handed.change_to_enabled)
+		device->left_handed.change_to_enabled(device);
+
+	if (device->scroll.change_scroll_method)
+		device->scroll.change_scroll_method(device);
+}
+
+void
 evdev_pointer_post_button(struct evdev_device *device,
 			  usec_t time,
 			  evdev_usage_t button,
@@ -195,13 +207,8 @@ evdev_pointer_post_button(struct evdev_device *device,
 				      button_code_from_usage(button),
 				      state);
 
-		if (state == LIBINPUT_BUTTON_STATE_RELEASED) {
-			if (device->left_handed.change_to_enabled)
-				device->left_handed.change_to_enabled(device);
-
-			if (device->scroll.change_scroll_method)
-				device->scroll.change_scroll_method(device);
-		}
+		if (state == LIBINPUT_BUTTON_STATE_RELEASED)
+			evdev_pointer_commit_deferred_config(device);
 	}
 }
 
@@ -329,6 +336,17 @@ evdev_pointer_notify_button(struct evdev_device *device,
 			    evdev_usage_t button,
 			    enum libinput_button_state state)
 {
+	/* Click lock first: the scroll button cannot lock but its press
+	 * still releases a lock */
+	if (evdev_click_lock_is_available(device) &&
+	    evdev_click_lock_filter_button(device, time, button, state)) {
+		/* The unlocking click is over, apply deferred config. A
+		 * locking release gets here too, config waits while locked */
+		if (state == LIBINPUT_BUTTON_STATE_RELEASED)
+			evdev_pointer_commit_deferred_config(device);
+		return;
+	}
+
 	if (device->scroll.method == LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN &&
 	    evdev_usage_cmp(button, device->scroll.button) == 0) {
 		evdev_button_scroll_button(device, time, state);
@@ -865,6 +883,23 @@ evdev_set_button_scroll_lock_enabled(struct evdev_device *device, bool enabled)
 		device->scroll.lock_state = BUTTONSCROLL_LOCK_DISABLED;
 }
 
+/* Ends a button scroll in progress, including one held by the scroll
+ * button lock, without the release of the scroll button */
+void
+evdev_reset_button_scroll(struct evdev_device *device, usec_t time)
+{
+	libinput_timer_cancel(&device->scroll.timer);
+
+	if (device->scroll.button_scroll_state == BUTTONSCROLL_SCROLLING)
+		evdev_stop_scroll(device,
+				  time,
+				  LIBINPUT_POINTER_AXIS_SOURCE_CONTINUOUS);
+	device->scroll.button_scroll_state = BUTTONSCROLL_IDLE;
+
+	if (device->scroll.lock_state != BUTTONSCROLL_LOCK_DISABLED)
+		device->scroll.lock_state = BUTTONSCROLL_LOCK_IDLE;
+}
+
 void
 evdev_init_button_scroll(struct evdev_device *device,
 			 void (*change_scroll_method)(struct evdev_device *))
@@ -1139,10 +1174,8 @@ evdev_device_dispatch(void *data)
 		evdev_device_dispatch_frame(libinput, device, frame);
 	}
 
-	if (rc != -EAGAIN && rc != -EINTR) {
-		libinput_remove_source(libinput, device->source);
-		device->source = NULL;
-	}
+	if (rc != -EAGAIN && rc != -EINTR)
+		libinput_remove_source(libinput, &device->source);
 }
 
 static inline bool
@@ -2064,6 +2097,11 @@ evdev_configure_device(struct evdev_device *device,
 			device->tags |= EVDEV_TAG_KEYPAD_SLIDE_SWITCH;
 		}
 
+		if (libevdev_has_event_code(evdev, EV_SW, SW_CAMERA_LENS_COVER)) {
+			device->seat_caps |= EVDEV_DEVICE_SWITCH;
+			device->tags |= EVDEV_TAG_CAMERA_LENS_COVER_SWITCH;
+		}
+
 		if (device->seat_caps & EVDEV_DEVICE_SWITCH)
 			evdev_log_info(device, "device is a switch device\n");
 	}
@@ -2625,7 +2663,7 @@ evdev_read_fuzz_prop(struct evdev_device *device, unsigned int code)
 	 * let's complain but still use a fuzz of zero for our view of the
 	 * device. Otherwise, the kernel will use the nonzero fuzz, we then
 	 * use the same fuzz on top of the pre-fuzzed data and that leads to
-	 * unresponsive behaviur.
+	 * unresponsive behavior.
 	 */
 	abs = libevdev_get_abs_info(device->evdev, code);
 	if (!abs || abs->fuzz == 0)
@@ -2747,6 +2785,9 @@ evdev_device_has_switch(struct evdev_device *device, enum libinput_switch sw)
 		break;
 	case LIBINPUT_SWITCH_KEYPAD_SLIDE:
 		code = SW_KEYPAD_SLIDE;
+		break;
+	case LIBINPUT_SWITCH_CAMERA_LENS_COVER:
+		code = SW_CAMERA_LENS_COVER;
 		break;
 	default:
 		return -1;
@@ -2927,15 +2968,21 @@ evdev_device_suspend(struct evdev_device *device)
 {
 	struct libinput *libinput = evdev_libinput_context(device);
 
-	evdev_notify_suspended_device(device);
+	/* A device may already be suspended, only notify the plugins if
+	 * we are about to close the fd */
+	if (device->fd != -1)
+		libinput_plugin_system_notify_device_suspended(&libinput->plugin_system,
+							       &device->base);
 
 	if (device->dispatch->interface->suspend)
 		device->dispatch->interface->suspend(device->dispatch, device);
 
-	if (device->source) {
-		libinput_remove_source(libinput, device->source);
-		device->source = NULL;
-	}
+	/* Paired devices must receive the neutral-state events before their
+	 * suspension callbacks remove the event listeners. */
+	evdev_notify_suspended_device(device);
+
+	if (device->source)
+		libinput_remove_source(libinput, &device->source);
 
 	if (device->fd != -1) {
 		close_restricted(libinput, device->fd);
@@ -2991,6 +3038,9 @@ evdev_device_resume(struct evdev_device *device)
 	device->source = libinput_add_fd(libinput, fd, evdev_device_dispatch, device);
 	if (!device->source)
 		return -ENOMEM;
+
+	libinput_plugin_system_notify_device_resumed(&libinput->plugin_system,
+						     &device->base);
 
 	evdev_notify_resumed_device(device);
 

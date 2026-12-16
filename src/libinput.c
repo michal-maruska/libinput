@@ -26,7 +26,9 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,7 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 
+#include "util-files.h"
 #include "util-input-event.h"
 #include "util-libinput.h"
 
@@ -81,6 +84,7 @@ ASSERT_INT_SIZE(enum libinput_config_middle_emulation_state);
 ASSERT_INT_SIZE(enum libinput_config_scroll_method);
 ASSERT_INT_SIZE(enum libinput_config_dwt_state);
 ASSERT_INT_SIZE(enum libinput_config_dwtp_state);
+ASSERT_INT_SIZE(enum libinput_config_click_lock_mode);
 
 static inline const char *
 event_type_to_str(enum libinput_event_type type)
@@ -1747,10 +1751,18 @@ libinput_tablet_tool_get_user_data(struct libinput_tablet_tool *tool)
 	return tool->user_data;
 }
 
+static inline void
+refcount_inc(int *refcount)
+{
+	if (*refcount == INT_MAX)
+		abort();
+	(*refcount)++;
+}
+
 LIBINPUT_EXPORT struct libinput_tablet_tool *
 libinput_tablet_tool_ref(struct libinput_tablet_tool *tool)
 {
-	tool->refcount++;
+	refcount_inc(&tool->refcount);
 	return tool;
 }
 
@@ -1851,12 +1863,54 @@ libinput_add_fd(struct libinput *libinput,
 	return source;
 }
 
-void
-libinput_remove_source(struct libinput *libinput, struct libinput_source *source)
+struct libinput_source *
+libinput_remove_source(struct libinput *libinput, struct libinput_source **source)
 {
-	epoll_ctl(libinput->epoll_fd, EPOLL_CTL_DEL, source->fd, NULL);
-	source->fd = -1;
-	list_insert(&libinput->source_destroy_list, &source->link);
+	auto src = *source;
+
+	*source = NULL;
+
+	epoll_ctl(libinput->epoll_fd, EPOLL_CTL_DEL, src->fd, NULL);
+	src->fd = -1;
+	list_insert(&libinput->source_destroy_list, &src->link);
+
+	return src;
+}
+
+static void
+libinput_tickle_source_dispatch(void *data)
+{
+	struct libinput *libinput = data;
+	char buf[32];
+
+	libinput->tickle.has_pending = false;
+
+	while (read(libinput->tickle.read_fd, buf, sizeof(buf)) > 0)
+		;
+}
+static int
+libinput_init_tickle_source(struct libinput *libinput)
+{
+	int fds[2] = { -1, -1 };
+
+	if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) == -1)
+		return -errno;
+
+	libinput->tickle.read_fd = fds[0];
+	libinput->tickle.write_fd = fds[1];
+	libinput->tickle.source = libinput_add_fd(libinput,
+						  libinput->tickle.read_fd,
+						  libinput_tickle_source_dispatch,
+						  libinput);
+	return 0;
+}
+
+static void
+libinput_tickle_source_destroy(struct libinput *libinput)
+{
+	libinput_remove_source(libinput, &libinput->tickle.source);
+	xclose(&libinput->tickle.read_fd);
+	xclose(&libinput->tickle.write_fd);
 }
 
 int
@@ -1871,6 +1925,11 @@ libinput_init(struct libinput *libinput,
 	libinput->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
 	if (libinput->epoll_fd < 0)
 		return -1;
+
+	if (libinput_init_tickle_source(libinput) < 0) {
+		close(libinput->epoll_fd);
+		return -1;
+	}
 
 	libinput->events_len = 4;
 	libinput->events = zalloc(libinput->events_len * sizeof(*libinput->events));
@@ -1888,6 +1947,7 @@ libinput_init(struct libinput *libinput,
 	libinput_plugin_system_init(&libinput->plugin_system);
 
 	if (libinput_timer_subsys_init(libinput) != 0) {
+		libinput_tickle_source_destroy(libinput);
 		free(libinput->events);
 		close(libinput->epoll_fd);
 		return -1;
@@ -1953,7 +2013,7 @@ libinput_drop_destroyed_sources(struct libinput *libinput)
 LIBINPUT_EXPORT struct libinput *
 libinput_ref(struct libinput *libinput)
 {
-	libinput->refcount++;
+	refcount_inc(&libinput->refcount);
 	return libinput;
 }
 
@@ -2001,6 +2061,8 @@ libinput_unref(struct libinput *libinput)
 	}
 
 	libinput_timer_subsys_destroy(libinput);
+	libinput_tickle_source_destroy(libinput);
+
 	libinput_drop_destroyed_sources(libinput);
 	quirks_context_unref(libinput->quirks);
 	close(libinput->epoll_fd);
@@ -2105,7 +2167,7 @@ libinput_seat_init(struct libinput_seat *seat,
 LIBINPUT_EXPORT struct libinput_seat *
 libinput_seat_ref(struct libinput_seat *seat)
 {
-	seat->refcount++;
+	refcount_inc(&seat->refcount);
 	return seat;
 }
 
@@ -2172,7 +2234,7 @@ libinput_device_init(struct libinput_device *device, struct libinput_seat *seat)
 LIBINPUT_EXPORT struct libinput_device *
 libinput_device_ref(struct libinput_device *device)
 {
-	device->refcount++;
+	refcount_inc(&device->refcount);
 	return device;
 }
 
@@ -2225,9 +2287,13 @@ libinput_dispatch(struct libinput *libinput)
 	else if (!usec_is_zero(libinput->dispatch_time))
 		libinput->dispatch_time = usec_from_uint64_t(0);
 
+	libinput->in_dispatch = true;
+
 	count = epoll_wait(libinput->epoll_fd, ep, ARRAY_LENGTH(ep), 0);
-	if (count < 0)
+	if (count < 0) {
+		libinput->in_dispatch = false;
 		return -errno;
+	}
 
 	for (i = 0; i < count; ++i) {
 		source = ep[i].data.ptr;
@@ -2236,6 +2302,8 @@ libinput_dispatch(struct libinput *libinput)
 
 		source->dispatch(source->user_data);
 	}
+
+	libinput->in_dispatch = false;
 
 	libinput_drop_destroyed_sources(libinput);
 
@@ -3310,6 +3378,17 @@ libinput_post_event(struct libinput *libinput, struct libinput_event *event)
 	libinput->events_count = events_count;
 	events[libinput->events_in] = event;
 	libinput->events_in = (libinput->events_in + 1) % libinput->events_len;
+
+	/* We may have queued this event outside of libinput_dispatch(), e.g.
+	 * in response to a config change. For those events we have to
+	 * tickle the epollfd to notify the compositor, otherwise it
+	 * won't notice there's an event waiting until the next external event.
+	 */
+	if (!libinput->in_dispatch && !libinput->tickle.has_pending) {
+		int rc = write(libinput->tickle.write_fd, "", 1);
+		if (rc == 1)
+			libinput->tickle.has_pending = true;
+	}
 }
 
 LIBINPUT_EXPORT struct libinput_event *
@@ -3608,7 +3687,7 @@ libinput_tablet_pad_mode_group_button_is_toggle(
 LIBINPUT_EXPORT struct libinput_tablet_pad_mode_group *
 libinput_tablet_pad_mode_group_ref(struct libinput_tablet_pad_mode_group *group)
 {
-	group->refcount++;
+	refcount_inc(&group->refcount);
 	return group;
 }
 
@@ -3936,7 +4015,7 @@ libinput_event_tablet_pad_get_base_event(struct libinput_event_tablet_pad *event
 LIBINPUT_EXPORT struct libinput_device_group *
 libinput_device_group_ref(struct libinput_device_group *group)
 {
-	group->refcount++;
+	refcount_inc(&group->refcount);
 	return group;
 }
 
@@ -4077,6 +4156,7 @@ libinput_device_config_tap_set_button_map(struct libinput_device *device,
 	switch (map) {
 	case LIBINPUT_CONFIG_TAP_MAP_LRM:
 	case LIBINPUT_CONFIG_TAP_MAP_LMR:
+	case LIBINPUT_CONFIG_TAP_MAP_LRN:
 		break;
 	default:
 		return LIBINPUT_CONFIG_STATUS_INVALID;
@@ -4137,6 +4217,43 @@ libinput_device_config_tap_get_default_drag_enabled(struct libinput_device *devi
 		return LIBINPUT_CONFIG_DRAG_DISABLED;
 
 	return device->config.tap->get_default_drag_enabled(device);
+}
+
+LIBINPUT_EXPORT enum libinput_config_status
+libinput_device_config_tap_set_multi_finger_drag_enabled(
+	struct libinput_device *device,
+	enum libinput_config_multi_finger_drag_state enable)
+{
+	if (enable != LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY &&
+	    enable != LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER &&
+	    enable != LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER)
+		return LIBINPUT_CONFIG_STATUS_INVALID;
+
+	if (libinput_device_config_tap_get_finger_count(device) == 0)
+		return enable == LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY
+			       ? LIBINPUT_CONFIG_STATUS_SUCCESS
+			       : LIBINPUT_CONFIG_STATUS_UNSUPPORTED;
+
+	return device->config.tap->set_multi_finger_drag_enabled(device, enable);
+}
+
+LIBINPUT_EXPORT enum libinput_config_multi_finger_drag_state
+libinput_device_config_tap_get_multi_finger_drag_enabled(struct libinput_device *device)
+{
+	if (libinput_device_config_tap_get_finger_count(device) == 0)
+		return LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY;
+
+	return device->config.tap->get_multi_finger_drag_enabled(device);
+}
+
+LIBINPUT_EXPORT enum libinput_config_multi_finger_drag_state
+libinput_device_config_tap_get_default_multi_finger_drag_enabled(
+	struct libinput_device *device)
+{
+	if (libinput_device_config_tap_get_finger_count(device) == 0)
+		return LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY;
+
+	return device->config.tap->get_default_multi_finger_drag_enabled(device);
 }
 
 LIBINPUT_EXPORT enum libinput_config_status
@@ -4517,7 +4634,8 @@ libinput_config_accel_set_points(struct libinput_config_accel *config,
 		return LIBINPUT_CONFIG_STATUS_INVALID;
 	}
 
-	if (step <= 0 || step > LIBINPUT_ACCEL_STEP_MAX)
+	/* Need the negation in case step is NaN */
+	if (!(step >= LIBINPUT_ACCEL_STEP_MIN && step <= LIBINPUT_ACCEL_STEP_MAX))
 		return LIBINPUT_CONFIG_STATUS_INVALID;
 
 	if (npoints < LIBINPUT_ACCEL_NPOINTS_MIN ||
@@ -4525,8 +4643,9 @@ libinput_config_accel_set_points(struct libinput_config_accel *config,
 		return LIBINPUT_CONFIG_STATUS_INVALID;
 
 	for (size_t idx = 0; idx < npoints; idx++) {
-		if (points[idx] < LIBINPUT_ACCEL_POINT_MIN_VALUE ||
-		    points[idx] > LIBINPUT_ACCEL_POINT_MAX_VALUE)
+		/* Need the negation in case a point is NaN */
+		if (!(points[idx] >= LIBINPUT_ACCEL_POINT_MIN_VALUE &&
+		      points[idx] <= LIBINPUT_ACCEL_POINT_MAX_VALUE))
 			return LIBINPUT_CONFIG_STATUS_INVALID;
 	}
 
@@ -5087,6 +5206,166 @@ libinput_device_config_rotation_get_default_angle(struct libinput_device *device
 		return 0;
 
 	return device->config.rotation->get_default_angle(device);
+}
+
+LIBINPUT_EXPORT uint32_t
+libinput_device_config_click_lock_get_modes(struct libinput_device *device)
+{
+	if (device->config.click_lock)
+		return device->config.click_lock->get_modes(device);
+
+	return 0;
+}
+
+LIBINPUT_EXPORT enum libinput_config_status
+libinput_device_config_click_lock_set_mode(struct libinput_device *device,
+					   enum libinput_config_click_lock_mode mode)
+{
+	/* Check mode is a single valid mode */
+	switch (mode) {
+	case LIBINPUT_CONFIG_CLICK_LOCK_DISABLED:
+	case LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT:
+		break;
+	default:
+		return LIBINPUT_CONFIG_STATUS_INVALID;
+	}
+
+	if ((libinput_device_config_click_lock_get_modes(device) & mode) != mode)
+		return LIBINPUT_CONFIG_STATUS_UNSUPPORTED;
+
+	if (device->config.click_lock)
+		return device->config.click_lock->set_mode(device, mode);
+
+	/* mode must be _DISABLED to get here */
+	return LIBINPUT_CONFIG_STATUS_SUCCESS;
+}
+
+LIBINPUT_EXPORT enum libinput_config_click_lock_mode
+libinput_device_config_click_lock_get_mode(struct libinput_device *device)
+{
+	if (device->config.click_lock)
+		return device->config.click_lock->get_mode(device);
+
+	return LIBINPUT_CONFIG_CLICK_LOCK_DISABLED;
+}
+
+LIBINPUT_EXPORT enum libinput_config_click_lock_mode
+libinput_device_config_click_lock_get_default_mode(struct libinput_device *device)
+{
+	if (device->config.click_lock)
+		return device->config.click_lock->get_default_mode(device);
+
+	return LIBINPUT_CONFIG_CLICK_LOCK_DISABLED;
+}
+
+LIBINPUT_EXPORT enum libinput_config_status
+libinput_device_config_click_lock_set_timeout(struct libinput_device *device,
+					      uint32_t millis)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return LIBINPUT_CONFIG_STATUS_UNSUPPORTED;
+
+	usec_t timeout = usec_from_millis(millis);
+	return device->config.click_lock->set_timeout(device, timeout);
+}
+
+LIBINPUT_EXPORT uint32_t
+libinput_device_config_click_lock_get_timeout(struct libinput_device *device)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return 0;
+
+	return usec_to_millis(device->config.click_lock->get_timeout(device));
+}
+
+LIBINPUT_EXPORT uint32_t
+libinput_device_config_click_lock_get_default_timeout(struct libinput_device *device)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return 0;
+
+	return usec_to_millis(device->config.click_lock->get_default_timeout(device));
+}
+
+LIBINPUT_EXPORT enum libinput_config_status
+libinput_device_config_click_lock_set_buttons(struct libinput_device *device,
+					      const uint32_t *buttons,
+					      size_t nbuttons)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return LIBINPUT_CONFIG_STATUS_UNSUPPORTED;
+
+	if (!buttons && nbuttons > 0)
+		return LIBINPUT_CONFIG_STATUS_INVALID;
+
+	return device->config.click_lock->set_buttons(device, buttons, nbuttons);
+}
+
+LIBINPUT_EXPORT size_t
+libinput_device_config_click_lock_get_buttons(struct libinput_device *device,
+					      uint32_t *buttons,
+					      size_t nbuttons)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return 0;
+
+	if (!buttons)
+		return 0;
+
+	return device->config.click_lock->get_buttons(device, buttons, nbuttons);
+}
+
+LIBINPUT_EXPORT size_t
+libinput_device_config_click_lock_get_default_buttons(struct libinput_device *device,
+						      uint32_t *buttons,
+						      size_t nbuttons)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return 0;
+
+	if (!buttons)
+		return 0;
+
+	return device->config.click_lock->get_default_buttons(device,
+							      buttons,
+							      nbuttons);
+}
+
+LIBINPUT_EXPORT enum libinput_config_status
+libinput_device_config_click_lock_set_threshold(struct libinput_device *device,
+						double mm)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return LIBINPUT_CONFIG_STATUS_UNSUPPORTED;
+
+	return device->config.click_lock->set_threshold(device, mm);
+}
+
+LIBINPUT_EXPORT double
+libinput_device_config_click_lock_get_threshold(struct libinput_device *device)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return 0.0;
+
+	return device->config.click_lock->get_threshold(device);
+}
+
+LIBINPUT_EXPORT double
+libinput_device_config_click_lock_get_default_threshold(struct libinput_device *device)
+{
+	if ((libinput_device_config_click_lock_get_modes(device) &
+	     LIBINPUT_CONFIG_CLICK_LOCK_TIMEOUT) == 0)
+		return 0.0;
+
+	return device->config.click_lock->get_default_threshold(device);
 }
 
 LIBINPUT_EXPORT int

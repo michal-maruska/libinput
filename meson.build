@@ -1,5 +1,5 @@
 project('libinput', 'c',
-	version : '1.32.0',
+	version : '1.33.0',
 	license : 'MIT/Expat',
 	default_options : [ 'c_std=gnu99', 'warning_level=2' ],
 	meson_version : '>= 0.64.0')
@@ -430,6 +430,7 @@ src_libinput = src_libfilter + [
 	'src/evdev-fallback.c',
 	'src/evdev-plugin.c',
 	'src/evdev-totem.c',
+	'src/evdev-click-lock.c',
 	'src/evdev-middle-button.c',
 	'src/evdev-mt-touchpad.c',
 	'src/evdev-mt-touchpad-tap.c',
@@ -512,7 +513,9 @@ pkgconfig.generate(
 	]
 )
 
-git_version_h = vcs_tag(command : ['git', 'describe'],
+# only describe libinput's own repository, not one it is unpacked inside
+git_dir = '--git-dir=' + (meson.project_source_root() / '.git')
+git_version_h = vcs_tag(command : ['git', git_dir, 'describe'],
 			fallback : 'unknown',
 			input : 'src/libinput-git-version.h.in',
 			output :'libinput-git-version.h')
@@ -885,6 +888,7 @@ if get_option('tests')
 		'test/litest-device-atmel-hover.c',
 		'test/litest-device-bcm5974.c',
 		'test/litest-device-calibrated-touchscreen.c',
+		'test/litest-device-camera-lens-cover-switch.c',
 		'test/litest-device-cyborg-rat-5.c',
 		'test/litest-device-dell-canvas-totem.c',
 		'test/litest-device-dell-canvas-totem-touch.c',
@@ -915,6 +919,7 @@ if get_option('tests')
 		'test/litest-device-nexus4-touch-screen.c',
 		'test/litest-device-magic-trackpad.c',
 		'test/litest-device-panasonic-cf-sv1.c',
+		'test/litest-device-panasonic-cf-fv1.c',
 		'test/litest-device-mouse.c',
 		'test/litest-device-mouse-wheel-tilt.c',
 		'test/litest-device-mouse-wheel-hires-disabled.c',
@@ -944,6 +949,7 @@ if get_option('tests')
 		'test/litest-device-thinkpad-extrabuttons.c',
 		'test/litest-device-trackpoint.c',
 		'test/litest-device-touch-screen.c',
+		'test/litest-device-touchpad-hysteresis.c',
 		'test/litest-device-touchpad-palm-threshold-zero.c',
 		'test/litest-device-touchscreen-invalid-range.c',
 		'test/litest-device-touchscreen-fuzz.c',
@@ -1069,6 +1075,7 @@ if get_option('tests')
 		'test/test-touchpad.c',
 		'test/test-touchpad-tap.c',
 		'test/test-touchpad-buttons.c',
+		'test/test-click-lock.c',
 		'test/test-trackpoint.c',
 		'test/test-trackball.c',
 		'test/test-misc.c',
@@ -1095,6 +1102,7 @@ if get_option('tests')
 	# When adding new TEST_COLLECTION() macros, add to this list and the CI
 	# $ git grep TEST_COLLECTION test/test-* | sed -e "s|.*TEST_COLLECTION(\(.*\))|\t\t'\1',|" | sort
 	collections = [
+		'click_lock',
 		'device',
 		'gestures',
 		'keyboard',
@@ -1118,6 +1126,7 @@ if get_option('tests')
 		'touchpad_palm',
 		'touchpad_tap',
 		'touchpad_tap_drag',
+		'touchpad_tap_multitap_drag',
 		'touchpad_tap_palm',
 		'trackball',
 		'trackpoint',

@@ -89,6 +89,10 @@ fallback_interface_get_switch_state(struct evdev_dispatch *evdev_dispatch,
 		return dispatch->keypad_slide.sw.state ? LIBINPUT_SWITCH_STATE_ON
 						       : LIBINPUT_SWITCH_STATE_OFF;
 		break;
+	case LIBINPUT_SWITCH_CAMERA_LENS_COVER:
+		return dispatch->camera_lens_cover.sw.state ? LIBINPUT_SWITCH_STATE_ON
+							    : LIBINPUT_SWITCH_STATE_OFF;
+		break;
 	default:
 		/* Internal function only, so we can abort here */
 		abort();
@@ -186,6 +190,9 @@ fallback_flush_relative_motion(struct fallback_dispatch *dispatch,
 
 	dispatch->rel.x = 0;
 	dispatch->rel.y = 0;
+
+	if (evdev_click_lock_wants_motion(device))
+		evdev_click_lock_handle_motion(device, time, &raw);
 
 	/* Use unaccelerated deltas for pointing stick scroll */
 	if (post_button_scroll(device, raw, time))
@@ -850,6 +857,20 @@ fallback_process_switch(struct fallback_dispatch *dispatch,
 				     LIBINPUT_SWITCH_KEYPAD_SLIDE,
 				     state);
 		break;
+	case EVDEV_SW_CAMERA_LENS_COVER:
+		if (dispatch->camera_lens_cover.sw.state == e->value)
+			return;
+
+		dispatch->camera_lens_cover.sw.state = e->value;
+		if (e->value)
+			state = LIBINPUT_SWITCH_STATE_ON;
+		else
+			state = LIBINPUT_SWITCH_STATE_OFF;
+		switch_notify_toggle(&device->base,
+				     time,
+				     LIBINPUT_SWITCH_CAMERA_LENS_COVER,
+				     state);
+		break;
 	default:
 		break;
 	}
@@ -1255,10 +1276,18 @@ fallback_return_to_neutral_state(struct fallback_dispatch *dispatch,
 	if (usec_is_zero(time))
 		return;
 
+	/* Before the keys: a locked button must not be released twice
+	 * and a held one must not lock on its release */
+	if (evdev_click_lock_is_available(device))
+		evdev_click_lock_reset(device, time);
 	cancel_touches(dispatch, device, NULL, time);
+	evdev_middlebutton_reset(device, time);
 	release_pressed_keys(dispatch, device, time);
+	/* The press of the scroll button is not posted while it is held, so
+	 * there is nothing to release for it above */
+	evdev_reset_button_scroll(device, time);
 	memset(dispatch->hw_key_mask, 0, sizeof(dispatch->hw_key_mask));
-	memset(dispatch->hw_key_mask, 0, sizeof(dispatch->last_hw_key_mask));
+	memset(dispatch->last_hw_key_mask, 0, sizeof(dispatch->last_hw_key_mask));
 }
 
 static void
@@ -1325,6 +1354,13 @@ fallback_interface_sync_initial_state(struct evdev_device *device,
 		switch_notify_toggle(&device->base,
 				     time,
 				     LIBINPUT_SWITCH_KEYPAD_SLIDE,
+				     LIBINPUT_SWITCH_STATE_ON);
+	}
+
+	if (dispatch->camera_lens_cover.sw.state) {
+		switch_notify_toggle(&device->base,
+				     time,
+				     LIBINPUT_SWITCH_CAMERA_LENS_COVER,
 				     LIBINPUT_SWITCH_STATE_ON);
 	}
 }
@@ -1593,7 +1629,8 @@ fallback_change_to_left_handed(struct evdev_device *device)
 	if (device->left_handed.want_enabled == device->left_handed.enabled)
 		return;
 
-	if (fallback_any_button_down(dispatch, device))
+	if (fallback_any_button_down(dispatch, device) ||
+	    evdev_click_lock_is_locked(device))
 		return;
 
 	device->left_handed.enabled = device->left_handed.want_enabled;
@@ -1609,8 +1646,12 @@ fallback_change_scroll_method(struct evdev_device *device)
 	    device->scroll.want_lock_enabled == device->scroll.lock_enabled)
 		return;
 
-	if (fallback_any_button_down(dispatch, device))
+	if (fallback_any_button_down(dispatch, device) ||
+	    evdev_click_lock_is_locked(device))
 		return;
+
+	/* No button is down but the scroll button lock may be engaged */
+	evdev_reset_button_scroll(device, libinput_now(evdev_libinput_context(device)));
 
 	device->scroll.method = device->scroll.want_method;
 	device->scroll.button = device->scroll.want_button;
@@ -1657,6 +1698,12 @@ static void
 fallback_init_rotation(struct fallback_dispatch *dispatch, struct evdev_device *device)
 {
 	if (device->tags & EVDEV_TAG_TRACKPOINT)
+		return;
+
+	/* Rotation only applies to relative motion, so don't offer it
+	 * on devices that have none, e.g. keyboards with a wheel */
+	if (!libevdev_has_event_code(device->evdev, EV_REL, REL_X) ||
+	    !libevdev_has_event_code(device->evdev, EV_REL, REL_Y))
 		return;
 
 	dispatch->rotation.config.is_available = fallback_rotation_config_is_available;
@@ -1760,6 +1807,13 @@ fallback_dispatch_init_switch(struct fallback_dispatch *dispatch,
 		dispatch->keypad_slide.sw.state = val;
 	}
 
+	if (device->tags & EVDEV_TAG_CAMERA_LENS_COVER_SWITCH) {
+		val = libevdev_get_event_value(device->evdev,
+					       EV_SW,
+					       SW_CAMERA_LENS_COVER);
+		dispatch->camera_lens_cover.sw.state = val;
+	}
+
 	libinput_device_init_event_listener(&dispatch->tablet_mode.other.listener);
 }
 
@@ -1841,6 +1895,14 @@ fallback_dispatch_create(struct libinput_device *libinput_device)
 
 		evdev_init_middlebutton(device, enable_by_default, want_config);
 	}
+
+	/* For now we only have click lock for devices with relative motion */
+	if (libevdev_has_event_code(device->evdev, EV_KEY, BTN_LEFT) &&
+	    libevdev_has_event_code(device->evdev, EV_REL, REL_X) &&
+	    libevdev_has_event_code(device->evdev, EV_REL, REL_Y) &&
+	    !libevdev_has_event_code(device->evdev, EV_ABS, ABS_X) &&
+	    !libevdev_has_event_code(device->evdev, EV_ABS, ABS_Y))
+		evdev_init_click_lock(device);
 
 	fallback_init_arbitration(dispatch, device);
 

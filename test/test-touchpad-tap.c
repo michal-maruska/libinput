@@ -28,6 +28,8 @@
 #include <libinput.h>
 #include <unistd.h>
 
+#include "util-time.h"
+
 #include "libinput-util.h"
 #include "litest.h"
 
@@ -2144,18 +2146,19 @@ END_TEST
 
 START_TEST(touchpad_tap_n_drag_3fg_swipe)
 {
-	/* Test: tap with 1-3 fingers, then immediate 3fg swipe.
-	 * We expect this to be a tap followed by a swipe.
-	 */
+	/* A swipe right after a tap works even if the tap has no button. */
 	struct litest_device *dev = litest_current_device();
 	struct libinput *li = dev->libinput;
 	int nfingers = litest_test_param_get_i32(test_env->params, "fingers");
+	enum libinput_config_tap_button_map map =
+		litest_test_param_get_i32(test_env->params, "map");
 	unsigned int button = 0;
 
 	if (litest_slot_count(dev) < 3)
 		return LITEST_NOT_APPLICABLE;
 
 	litest_enable_tap(dev->libinput_device);
+	litest_set_tap_map(dev->libinput_device, map);
 	litest_disable_hold_gestures(dev->libinput_device);
 
 	switch (nfingers) {
@@ -2166,7 +2169,7 @@ START_TEST(touchpad_tap_n_drag_3fg_swipe)
 		button = BTN_RIGHT;
 		break;
 	case 3:
-		button = BTN_MIDDLE;
+		button = map == LIBINPUT_CONFIG_TAP_MAP_LRN ? 0 : BTN_MIDDLE;
 		break;
 	default:
 		litest_abort_msg("Unexpected number of fingers (%d)", nfingers);
@@ -2204,8 +2207,10 @@ START_TEST(touchpad_tap_n_drag_3fg_swipe)
 	litest_touch_move_three_touches(dev, 30, 50, 50, 50, 80, 50, 0, 20, 10);
 	litest_dispatch(li);
 
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
+	if (button) {
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
+	}
 
 	litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN, 3);
 	litest_assert_only_typed_events(li, LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE);
@@ -2325,6 +2330,7 @@ START_TEST(touchpad_2fg_tap)
 
 	switch (map) {
 	case LIBINPUT_CONFIG_TAP_MAP_LRM:
+	case LIBINPUT_CONFIG_TAP_MAP_LRN:
 		button = BTN_RIGHT;
 		break;
 	case LIBINPUT_CONFIG_TAP_MAP_LMR:
@@ -2376,6 +2382,7 @@ START_TEST(touchpad_2fg_tap_inverted)
 
 	switch (map) {
 	case LIBINPUT_CONFIG_TAP_MAP_LRM:
+	case LIBINPUT_CONFIG_TAP_MAP_LRN:
 		button = BTN_RIGHT;
 		break;
 	case LIBINPUT_CONFIG_TAP_MAP_LMR:
@@ -2881,6 +2888,8 @@ START_TEST(touchpad_3fg_tap)
 	case LIBINPUT_CONFIG_TAP_MAP_LMR:
 		button = BTN_RIGHT;
 		break;
+	case LIBINPUT_CONFIG_TAP_MAP_LRN:
+		break;
 	default:
 		litest_abort_msg("Invalid map range %d", map);
 	}
@@ -2904,6 +2913,11 @@ START_TEST(touchpad_3fg_tap)
 		litest_touch_up(dev, (i + 0) % 3);
 
 		litest_timeout_tap(li);
+
+		if (!button) {
+			litest_assert_empty_queue(li);
+			continue;
+		}
 
 		ev = libinput_get_event(li);
 		ptrev = litest_is_button_event(ev,
@@ -3141,6 +3155,8 @@ START_TEST(touchpad_3fg_tap_btntool)
 	case LIBINPUT_CONFIG_TAP_MAP_LMR:
 		button = BTN_RIGHT;
 		break;
+	case LIBINPUT_CONFIG_TAP_MAP_LRN:
+		break;
 	default:
 		litest_abort_msg("Invalid map range %d", map);
 	}
@@ -3160,9 +3176,11 @@ START_TEST(touchpad_3fg_tap_btntool)
 
 	litest_dispatch(li);
 
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
+	if (button)
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
 	litest_timeout_tap(li);
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
+	if (button)
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
 
 	litest_assert_empty_queue(li);
 }
@@ -3192,6 +3210,8 @@ START_TEST(touchpad_3fg_tap_btntool_inverted)
 	case LIBINPUT_CONFIG_TAP_MAP_LMR:
 		button = BTN_RIGHT;
 		break;
+	case LIBINPUT_CONFIG_TAP_MAP_LRN:
+		break;
 	default:
 		litest_abort_msg("invalid map range %d", map);
 	}
@@ -3211,9 +3231,11 @@ START_TEST(touchpad_3fg_tap_btntool_inverted)
 
 	litest_dispatch(li);
 
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
+	if (button)
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
 	litest_timeout_tap(li);
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
+	if (button)
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
 
 	litest_assert_empty_queue(li);
 }
@@ -3243,6 +3265,8 @@ START_TEST(touchpad_3fg_tap_btntool_pointerjump)
 	case LIBINPUT_CONFIG_TAP_MAP_LMR:
 		button = BTN_RIGHT;
 		break;
+	case LIBINPUT_CONFIG_TAP_MAP_LRN:
+		break;
 	default:
 		litest_abort_msg("Invalid map range %d", map);
 	}
@@ -3265,9 +3289,11 @@ START_TEST(touchpad_3fg_tap_btntool_pointerjump)
 
 	litest_dispatch(li);
 
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
+	if (button)
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
 	litest_timeout_tap(li);
-	litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
+	if (button)
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
 
 	litest_assert_empty_queue(li);
 }
@@ -3750,22 +3776,25 @@ START_TEST(touchpad_tap_set_map)
 	enum libinput_config_status status;
 
 	map = LIBINPUT_CONFIG_TAP_MAP_LRM;
-	status = libinput_device_config_tap_set_button_map(device, map);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_tap_set_button_map(device, map));
 	map = libinput_device_config_tap_get_button_map(dev->libinput_device);
 	litest_assert_enum_eq(map, LIBINPUT_CONFIG_TAP_MAP_LRM);
 
 	map = LIBINPUT_CONFIG_TAP_MAP_LMR;
-	status = libinput_device_config_tap_set_button_map(device, map);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_tap_set_button_map(device, map));
 	map = libinput_device_config_tap_get_button_map(dev->libinput_device);
 	litest_assert_enum_eq(map, LIBINPUT_CONFIG_TAP_MAP_LMR);
+
+	map = LIBINPUT_CONFIG_TAP_MAP_LRN;
+	litest_assert_config(libinput_device_config_tap_set_button_map(device, map));
+	map = libinput_device_config_tap_get_button_map(device);
+	litest_assert_enum_eq(map, LIBINPUT_CONFIG_TAP_MAP_LRN);
 
 	map = LIBINPUT_CONFIG_TAP_MAP_LRM - 1;
 	status = libinput_device_config_tap_set_button_map(device, map);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
 
-	map = LIBINPUT_CONFIG_TAP_MAP_LMR + 1;
+	map = LIBINPUT_CONFIG_TAP_MAP_LRN + 1;
 	status = libinput_device_config_tap_set_button_map(device, map);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
 }
@@ -3786,11 +3815,15 @@ START_TEST(touchpad_tap_set_map_no_tapping)
 	status = libinput_device_config_tap_set_button_map(device, map);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
 
+	map = LIBINPUT_CONFIG_TAP_MAP_LRN;
+	status = libinput_device_config_tap_set_button_map(device, map);
+	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
+
 	map = LIBINPUT_CONFIG_TAP_MAP_LRM - 1;
 	status = libinput_device_config_tap_set_button_map(device, map);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
 
-	map = LIBINPUT_CONFIG_TAP_MAP_LMR + 1;
+	map = LIBINPUT_CONFIG_TAP_MAP_LRN + 1;
 	status = libinput_device_config_tap_set_button_map(device, map);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
 }
@@ -3838,6 +3871,116 @@ START_TEST(touchpad_tap_map_delayed)
 	litest_timeout_tap(li);
 	litest_assert_button_event(li, BTN_RIGHT, LIBINPUT_BUTTON_STATE_RELEASED);
 
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
+START_TEST(touchpad_tap_map_delayed_release)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput_device *device = dev->libinput_device;
+	struct libinput *li = dev->libinput;
+	bool disable_tap = litest_test_param_get_bool(test_env->params, "disable-tap");
+
+	if (litest_slot_count(dev) < 3)
+		return LITEST_NOT_APPLICABLE;
+
+	litest_enable_tap(device);
+	litest_set_tap_map(device, LIBINPUT_CONFIG_TAP_MAP_LRM);
+	litest_enable_tap_drag(device);
+	litest_enable_multi_finger_tap_drag(
+		device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+	litest_disable_hold_gestures(device);
+	litest_drain_events(li);
+
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_down(dev, 1, 70, 50);
+	litest_touch_down(dev, 2, 80, 50);
+	litest_touch_up(dev, 2);
+	litest_touch_up(dev, 1);
+	litest_touch_up(dev, 0);
+	litest_assert_button_event(li, BTN_MIDDLE, LIBINPUT_BUTTON_STATE_PRESSED);
+	litest_assert_empty_queue(li);
+
+	/* The held button must be released under the old mapping. */
+	litest_set_tap_map(device, LIBINPUT_CONFIG_TAP_MAP_LMR);
+	if (disable_tap) {
+		litest_disable_tap(device);
+		litest_enable_tap(device);
+	} else {
+		litest_timeout_tapndrag(li);
+	}
+	litest_assert_button_event(li, BTN_MIDDLE, LIBINPUT_BUTTON_STATE_RELEASED);
+	litest_assert_empty_queue(li);
+
+	/* The next tap must use the new mapping immediately. */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_down(dev, 1, 70, 50);
+	litest_touch_down(dev, 2, 80, 50);
+	litest_touch_up(dev, 2);
+	litest_touch_up(dev, 1);
+	litest_touch_up(dev, 0);
+	litest_assert_button_event(li, BTN_RIGHT, LIBINPUT_BUTTON_STATE_PRESSED);
+	litest_timeout_tapndrag(li);
+	litest_assert_button_event(li, BTN_RIGHT, LIBINPUT_BUTTON_STATE_RELEASED);
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
+START_TEST(touchpad_3fg_tap_map_lrn_delayed)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput_device *device = dev->libinput_device;
+	struct libinput *li = dev->libinput;
+	bool disable_tap = litest_test_param_get_bool(test_env->params, "disable-tap");
+
+	if (litest_slot_count(dev) < 3)
+		return LITEST_NOT_APPLICABLE;
+
+	litest_enable_tap(device);
+	litest_enable_tap_drag(device);
+	litest_enable_multi_finger_tap_drag(
+		device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+	litest_disable_hold_gestures(device);
+	litest_drain_events(li);
+
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_down(dev, 1, 70, 50);
+	litest_touch_down(dev, 2, 80, 50);
+	litest_touch_up(dev, 2);
+	litest_touch_up(dev, 1);
+	litest_touch_up(dev, 0);
+	litest_dispatch(li);
+	litest_assert_button_event(li, BTN_MIDDLE, LIBINPUT_BUTTON_STATE_PRESSED);
+
+	/* The old mapping must still release the middle button. */
+	litest_assert_empty_queue(li);
+	litest_set_tap_map(device, LIBINPUT_CONFIG_TAP_MAP_LRN);
+	if (disable_tap) {
+		litest_disable_tap(device);
+		litest_enable_tap(device);
+	} else {
+		litest_timeout_tap(li);
+	}
+	litest_assert_button_event(li, BTN_MIDDLE, LIBINPUT_BUTTON_STATE_RELEASED);
+	litest_assert_empty_queue(li);
+
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_down(dev, 1, 70, 50);
+	litest_touch_down(dev, 2, 80, 50);
+	litest_touch_up(dev, 2);
+	litest_touch_up(dev, 1);
+	litest_touch_up(dev, 0);
+	litest_assert_empty_queue(li);
+
+	/* A new tap immediately afterwards must still work as a left click. */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_up(dev, 0);
+	litest_timeout_tap(li);
+	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
+	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_RELEASED);
 	litest_assert_empty_queue(li);
 }
 END_TEST
@@ -3900,10 +4043,9 @@ START_TEST(touchpad_drag_config_unsupported)
 		dev->libinput_device,
 		LIBINPUT_CONFIG_DRAG_ENABLED);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
-	status = libinput_device_config_tap_set_drag_enabled(
+	litest_assert_config(libinput_device_config_tap_set_drag_enabled(
 		dev->libinput_device,
-		LIBINPUT_CONFIG_DRAG_DISABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_DRAG_DISABLED));
 }
 END_TEST
 
@@ -3925,7 +4067,7 @@ START_TEST(touchpad_drag_config_enabledisable)
 	litest_assert_enum_eq(state, LIBINPUT_CONFIG_DRAG_ENABLED);
 
 	/* same thing with tapping disabled */
-	litest_enable_tap(dev->libinput_device);
+	litest_disable_tap(dev->libinput_device);
 
 	litest_disable_tap_drag(dev->libinput_device);
 	state = libinput_device_config_tap_get_drag_enabled(dev->libinput_device);
@@ -4167,6 +4309,311 @@ START_TEST(touchpad_drag_disabled_multitap_no_drag)
 }
 END_TEST
 
+START_TEST(touchpad_multi_finger_drag_config_invalid)
+{
+	struct litest_device *dev = litest_current_device();
+
+	litest_assert_enum_eq(libinput_device_config_tap_set_multi_finger_drag_enabled(
+				      dev->libinput_device,
+				      5),
+			      LIBINPUT_CONFIG_STATUS_INVALID);
+	litest_assert_enum_eq(libinput_device_config_tap_set_multi_finger_drag_enabled(
+				      dev->libinput_device,
+				      -1),
+			      LIBINPUT_CONFIG_STATUS_INVALID);
+}
+END_TEST
+
+START_TEST(touchpad_multi_finger_drag_config_unsupported)
+{
+	struct litest_device *dev = litest_current_device();
+	enum libinput_config_status status;
+
+	litest_assert_enum_eq(
+		libinput_device_config_tap_get_default_multi_finger_drag_enabled(
+			dev->libinput_device),
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+	litest_assert_enum_eq(libinput_device_config_tap_get_multi_finger_drag_enabled(
+				      dev->libinput_device),
+			      LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+	status = libinput_device_config_tap_set_multi_finger_drag_enabled(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER);
+	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
+	status = libinput_device_config_tap_set_multi_finger_drag_enabled(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
+
+	litest_assert_config(libinput_device_config_tap_set_multi_finger_drag_enabled(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY));
+}
+END_TEST
+
+START_TEST(touchpad_multi_finger_drag_config_enabledisable)
+{
+	struct litest_device *dev = litest_current_device();
+	enum libinput_config_multi_finger_drag_state state;
+
+	litest_disable_hold_gestures(dev->libinput_device);
+
+	litest_enable_tap(dev->libinput_device);
+
+	litest_enable_multi_finger_tap_drag(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+	state = libinput_device_config_tap_get_multi_finger_drag_enabled(
+		dev->libinput_device);
+	litest_assert_enum_eq(state,
+			      LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+
+	litest_enable_multi_finger_tap_drag(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER);
+	state = libinput_device_config_tap_get_multi_finger_drag_enabled(
+		dev->libinput_device);
+	litest_assert_enum_eq(state,
+			      LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER);
+
+	litest_enable_multi_finger_tap_drag(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+	state = libinput_device_config_tap_get_multi_finger_drag_enabled(
+		dev->libinput_device);
+	litest_assert_enum_eq(
+		state,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+
+	/* same thing with tapping disabled */
+	litest_disable_tap(dev->libinput_device);
+
+	litest_enable_multi_finger_tap_drag(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+	state = libinput_device_config_tap_get_multi_finger_drag_enabled(
+		dev->libinput_device);
+	litest_assert_enum_eq(state,
+			      LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+
+	litest_enable_multi_finger_tap_drag(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER);
+	state = libinput_device_config_tap_get_multi_finger_drag_enabled(
+		dev->libinput_device);
+	litest_assert_enum_eq(state,
+			      LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER);
+
+	litest_enable_multi_finger_tap_drag(
+		dev->libinput_device,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+	state = libinput_device_config_tap_get_multi_finger_drag_enabled(
+		dev->libinput_device);
+	litest_assert_enum_eq(
+		state,
+		LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+}
+END_TEST
+
+START_TEST(touchpad_multi_finger_drag)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	int nfingers = litest_test_param_get_i32(test_env->params, "fingers");
+	int max_drag_fingers =
+		litest_test_param_get_i32(test_env->params, "max_drag_fingers");
+	unsigned int button = 0;
+
+	if (nfingers > litest_slot_count(dev))
+		return LITEST_NOT_APPLICABLE;
+
+	litest_enable_tap(dev->libinput_device);
+
+	litest_enable_tap_drag(dev->libinput_device);
+	switch (max_drag_fingers) {
+	case 1:
+		litest_enable_multi_finger_tap_drag(
+			dev->libinput_device,
+			LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+		break;
+	case 2:
+		litest_enable_multi_finger_tap_drag(
+			dev->libinput_device,
+			LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER);
+		break;
+	case 3:
+		litest_enable_multi_finger_tap_drag(
+			dev->libinput_device,
+			LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+		break;
+	}
+	litest_disable_hold_gestures(dev->libinput_device);
+
+	switch (nfingers) {
+	case 1:
+		button = BTN_LEFT;
+		break;
+	case 2:
+		button = BTN_RIGHT;
+		break;
+	case 3:
+		button = BTN_MIDDLE;
+		break;
+	default:
+		litest_abort_msg("Unexpected number of fingers (%d)", nfingers);
+	}
+
+	litest_drain_events(li);
+
+	switch (nfingers) {
+	case 3:
+		litest_touch_down(dev, 2, 60, 30);
+		_fallthrough_;
+	case 2:
+		litest_touch_down(dev, 1, 50, 30);
+		_fallthrough_;
+	case 1:
+		litest_touch_down(dev, 0, 40, 30);
+		break;
+	}
+	switch (nfingers) {
+	case 3:
+		litest_touch_up(dev, 2);
+		_fallthrough_;
+	case 2:
+		litest_touch_up(dev, 1);
+		_fallthrough_;
+	case 1:
+		litest_touch_up(dev, 0);
+		break;
+	}
+
+	litest_dispatch(li);
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_move_to(dev, 0, 50, 50, 90, 90, 10);
+	litest_touch_up(dev, 0);
+	litest_dispatch(li);
+
+	if (max_drag_fingers >= nfingers) { // Expect a drag
+		struct libinput_event *ev;
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
+		while (libinput_next_event_type(li) == LIBINPUT_EVENT_POINTER_MOTION) {
+			ev = libinput_get_event(li);
+			libinput_event_destroy(ev);
+		}
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
+	} else { // Don't expect a drag
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_assert_button_event(li, button, LIBINPUT_BUTTON_STATE_RELEASED);
+		litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+	}
+
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
+START_TEST(touchpad_multi_finger_drag_immediate)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	struct libinput_event *ev;
+	struct libinput_event_pointer *ptrev;
+	uint64_t press_time, release_time;
+	int nfingers = litest_test_param_get_i32(test_env->params, "fingers");
+	int max_drag_fingers =
+		litest_test_param_get_i32(test_env->params, "max_drag_fingers");
+	unsigned int button = 0;
+
+	if (nfingers > litest_slot_count(dev) || nfingers == 1)
+		return LITEST_NOT_APPLICABLE;
+
+	litest_enable_tap(dev->libinput_device);
+
+	litest_enable_tap_drag(dev->libinput_device);
+	switch (max_drag_fingers) {
+	case 1:
+		litest_enable_multi_finger_tap_drag(
+			dev->libinput_device,
+			LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_FINGER_ONLY);
+		break;
+	case 2:
+		litest_enable_multi_finger_tap_drag(
+			dev->libinput_device,
+			LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_AND_TWO_FINGER);
+		break;
+	case 3:
+		litest_enable_multi_finger_tap_drag(
+			dev->libinput_device,
+			LIBINPUT_CONFIG_MULTI_FINGER_DRAG_SINGLE_TWO_THREE_FINGER);
+		break;
+	}
+	litest_disable_hold_gestures(dev->libinput_device);
+
+	switch (nfingers) {
+	case 1:
+		button = BTN_LEFT;
+		break;
+	case 2:
+		button = BTN_RIGHT;
+		break;
+	case 3:
+		button = BTN_MIDDLE;
+		break;
+	default:
+		litest_abort_msg("Unexpected number of fingers (%d)", nfingers);
+	}
+
+	litest_drain_events(li);
+
+	switch (nfingers) {
+	case 3:
+		litest_touch_down(dev, 2, 60, 30);
+		_fallthrough_;
+	case 2:
+		litest_touch_down(dev, 1, 50, 30);
+		_fallthrough_;
+	case 1:
+		litest_touch_down(dev, 0, 40, 30);
+		break;
+	}
+
+	litest_timeout(li, 10);
+
+	switch (nfingers) {
+	case 3:
+		litest_touch_up(dev, 2);
+		_fallthrough_;
+	case 2:
+		litest_touch_up(dev, 1);
+		_fallthrough_;
+	case 1:
+		litest_touch_up(dev, 0);
+		break;
+	}
+	litest_dispatch(li);
+
+	// Don't expect a drag
+	ev = libinput_get_event(li);
+	ptrev = litest_is_button_event(ev, button, LIBINPUT_BUTTON_STATE_PRESSED);
+	press_time = libinput_event_pointer_get_time(ptrev);
+	libinput_event_destroy(ev);
+
+	usec_t before = usec_from_now();
+
+	litest_wait_for_event_of_type(li, LIBINPUT_EVENT_POINTER_BUTTON);
+
+	usec_t after = usec_from_now();
+
+	ev = libinput_get_event(li);
+	ptrev = litest_is_button_event(ev, button, LIBINPUT_BUTTON_STATE_RELEASED);
+	release_time = libinput_event_pointer_get_time(ptrev);
+	libinput_event_destroy(ev);
+
+	usec_t interval = usec_delta(after, before);
+	litest_assert_int_gt(release_time + usec_to_millis(interval), press_time);
+}
+END_TEST
+
 START_TEST(touchpad_drag_lock_default_disabled)
 {
 	struct litest_device *dev = litest_current_device();
@@ -4179,32 +4626,28 @@ START_TEST(touchpad_drag_lock_default_disabled)
 		libinput_device_config_tap_get_default_drag_lock_enabled(device),
 		LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
 
-	status = libinput_device_config_tap_set_drag_lock_enabled(
+	litest_assert_config(libinput_device_config_tap_set_drag_lock_enabled(
 		device,
-		LIBINPUT_CONFIG_DRAG_LOCK_ENABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_DRAG_LOCK_ENABLED));
 	/* ENABLED is a legacy spelling for ENABLED_TIMEOUT */
 	litest_assert_enum_eq(libinput_device_config_tap_get_drag_lock_enabled(device),
 			      LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_TIMEOUT);
 
-	status = libinput_device_config_tap_set_drag_lock_enabled(
+	litest_assert_config(libinput_device_config_tap_set_drag_lock_enabled(
 		device,
-		LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_DRAG_LOCK_DISABLED));
 	litest_assert_enum_eq(libinput_device_config_tap_get_drag_lock_enabled(device),
 			      LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
 
-	status = libinput_device_config_tap_set_drag_lock_enabled(
+	litest_assert_config(libinput_device_config_tap_set_drag_lock_enabled(
 		device,
-		LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_TIMEOUT);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_TIMEOUT));
 	litest_assert_enum_eq(libinput_device_config_tap_get_drag_lock_enabled(device),
 			      LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_TIMEOUT);
 
-	status = libinput_device_config_tap_set_drag_lock_enabled(
+	litest_assert_config(libinput_device_config_tap_set_drag_lock_enabled(
 		device,
-		LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY));
 	litest_assert_enum_eq(libinput_device_config_tap_get_drag_lock_enabled(device),
 			      LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY);
 
@@ -4240,10 +4683,9 @@ START_TEST(touchpad_drag_lock_default_unavailable)
 		LIBINPUT_CONFIG_DRAG_LOCK_ENABLED_STICKY);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
 
-	status = libinput_device_config_tap_set_drag_lock_enabled(
+	litest_assert_config(libinput_device_config_tap_set_drag_lock_enabled(
 		device,
-		LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_DRAG_LOCK_DISABLED));
 
 	status = libinput_device_config_tap_set_drag_lock_enabled(device, 3);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
@@ -5564,6 +6006,180 @@ START_TEST(touchpad_tap_palm_3fg_start)
 }
 END_TEST
 
+enum former_palm_edge_test_cases {
+	FORMER_PALM_MOVE_ONLY,
+	FORMER_PALM_1FG_TAP,
+	FORMER_PALM_2FG_TAP,
+};
+
+START_TEST(touchpad_tap_palm_edge_move_tap)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	enum former_palm_edge_test_cases which =
+		litest_test_param_get_u32(test_env->params, "which");
+
+	if (litest_slot_count(dev) < 2 || !litest_has_palm_detect_size(dev))
+		return LITEST_NOT_APPLICABLE;
+
+	litest_enable_tap(dev->libinput_device);
+	litest_disable_hold_gestures(dev->libinput_device);
+	litest_drain_events(li);
+
+	/* Touch down on the right edge - starts out as palm */
+	litest_touch_down(dev, 0, 99, 50);
+	litest_dispatch(li);
+	litest_assert_empty_queue(li);
+
+	/* Move towards the centre quickly enough to persuade edge palm
+	 * detection that this is not a palm. */
+	litest_touch_move_to(dev, 0, 99, 50, 80, 50, 10);
+	litest_dispatch(li);
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+
+	switch (which) {
+	case FORMER_PALM_MOVE_ONLY:
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+		litest_assert_empty_queue(li);
+		break;
+	case FORMER_PALM_1FG_TAP:
+		/* lift and tap, should be a 1fg tap */
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+		litest_assert_empty_queue(li);
+
+		litest_touch_down(dev, 0, 50, 50);
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+
+		litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_timeout_tap(li);
+		litest_assert_button_event(li,
+					   BTN_LEFT,
+					   LIBINPUT_BUTTON_STATE_RELEASED);
+
+		litest_assert_empty_queue(li);
+		break;
+	case FORMER_PALM_2FG_TAP:
+		/* tap with a second finger, this must not be a tap */
+		litest_touch_down(dev, 1, 50, 50);
+		litest_dispatch(li);
+		msleep(50);
+		litest_touch_up(dev, 1);
+		litest_dispatch(li);
+		litest_timeout_tap(li);
+
+		litest_assert_empty_queue(li);
+
+		/* lift first finger */
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+		litest_assert_empty_queue(li);
+		break;
+	}
+}
+END_TEST
+
+enum former_palm_tool_type_test_cases {
+	FORMER_PALM_TOOL_RELEASE_IMMEDIATELY,
+	FORMER_PALM_TOOL_RELEASE_LATER,
+	FORMER_PALM_TOOL_1FG_TAP,
+	FORMER_PALM_TOOL_2FG_TAP,
+};
+
+START_TEST(touchpad_tap_palm_tool_type_stops_being_palm)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	unsigned int which = litest_test_param_get_u32(test_env->params, "which");
+
+	if (litest_slot_count(dev) < 2 || !litest_has_palm_detect_size(dev))
+		return LITEST_NOT_APPLICABLE;
+
+	litest_enable_tap(dev->libinput_device);
+	litest_disable_hold_gestures(dev->libinput_device);
+	litest_drain_events(li);
+
+	litest_with_event_frame(dev) {
+		litest_touch_down(dev, 0, 50, 50);
+		litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
+	}
+	litest_dispatch(li);
+	litest_assert_empty_queue(li);
+
+	litest_with_event_frame(dev) {
+		litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+		litest_touch_move(dev, 0, 51, 50);
+	}
+
+	switch (which) {
+	case FORMER_PALM_TOOL_RELEASE_IMMEDIATELY:
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+		litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_timeout_tap(li);
+		litest_assert_button_event(li,
+					   BTN_LEFT,
+					   LIBINPUT_BUTTON_STATE_RELEASED);
+
+		litest_assert_empty_queue(li);
+		break;
+	case FORMER_PALM_TOOL_RELEASE_LATER:
+		litest_timeout_tap(li);
+		litest_dispatch(li);
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+		litest_assert_empty_queue(li);
+		break;
+	case FORMER_PALM_TOOL_1FG_TAP:
+		/* lift and tap, should be a double tap */
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+
+		litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_timeout_tap(li);
+		litest_assert_button_event(li,
+					   BTN_LEFT,
+					   LIBINPUT_BUTTON_STATE_RELEASED);
+
+		litest_touch_down(dev, 0, 50, 50);
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+
+		litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_timeout_tap(li);
+		litest_assert_button_event(li,
+					   BTN_LEFT,
+					   LIBINPUT_BUTTON_STATE_RELEASED);
+
+		litest_assert_empty_queue(li);
+		break;
+	case FORMER_PALM_TOOL_2FG_TAP:
+		/* tap with a second finger, this must be a 2fg tap */
+		litest_touch_down(dev, 1, 50, 50);
+		litest_dispatch(li);
+		litest_touch_up(dev, 1);
+		litest_dispatch(li);
+		litest_timeout_tap(li);
+
+		litest_assert_button_event(li,
+					   BTN_RIGHT,
+					   LIBINPUT_BUTTON_STATE_PRESSED);
+		litest_assert_button_event(li,
+					   BTN_RIGHT,
+					   LIBINPUT_BUTTON_STATE_RELEASED);
+
+		/* lift first finger */
+		litest_touch_up(dev, 0);
+		litest_dispatch(li);
+		litest_timeout_tap(li);
+		litest_assert_empty_queue(li);
+		break;
+	}
+}
+END_TEST
+
 TEST_COLLECTION(touchpad_tap)
 {
 	/* clang-format off */
@@ -5601,8 +6217,9 @@ TEST_COLLECTION(touchpad_tap)
 	litest_add(touchpad_5fg_tap, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT);
 	litest_add(touchpad_5fg_tap_quickrelease, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT);
 
-	litest_with_parameters(params, "map", 'I', 2, litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LRM, "LRM"),
-						      litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LMR, "LMR")) {
+	litest_with_parameters(params, "map", 'I', 3, litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LRM, "LRM"),
+						      litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LMR, "LMR"),
+						      litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LRN, "LRN")) {
 		litest_add_parametrized(touchpad_2fg_tap, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT, params);
 		litest_add_parametrized(touchpad_2fg_tap_inverted, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
 		litest_add_parametrized(touchpad_3fg_tap_btntool, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
@@ -5633,6 +6250,16 @@ TEST_COLLECTION(touchpad_tap)
 	litest_add(touchpad_tap_set_map_no_tapping, LITEST_ANY, LITEST_TOUCHPAD);
 	litest_add(touchpad_tap_get_map_no_tapping, LITEST_ANY, LITEST_TOUCHPAD);
 	litest_add(touchpad_tap_map_delayed, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT);
+	litest_with_parameters(params, "disable-tap", 'b') {
+		litest_add_parametrized(touchpad_tap_map_delayed_release,
+					 LITEST_TOUCHPAD,
+					 LITEST_SINGLE_TOUCH | LITEST_SEMI_MT,
+					 params);
+		litest_add_parametrized(touchpad_3fg_tap_map_lrn_delayed,
+					 LITEST_TOUCHPAD,
+					 LITEST_SINGLE_TOUCH | LITEST_SEMI_MT,
+					 params);
+	}
 
 	litest_add(clickpad_1fg_tap_click, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(clickpad_2fg_tap_click, LITEST_CLICKPAD, LITEST_SINGLE_TOUCH|LITEST_APPLE_CLICKPAD);
@@ -5645,24 +6272,6 @@ TEST_COLLECTION(touchpad_tap_drag)
 	litest_add(touchpad_drag_lock_default_disabled, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_drag_lock_default_unavailable, LITEST_ANY, LITEST_TOUCHPAD);
 
-	litest_with_parameters(params, "fingers", 'i', 3, 1, 2, 3,
-				       "taps", 'i', 3, 3, 4, 5) {
-		litest_add_parametrized(touchpad_multitap_n_drag_tap_click, LITEST_CLICKPAD, LITEST_ANY, params);
-
-		litest_add_parametrized(touchpad_multitap_n_drag_timeout, LITEST_TOUCHPAD, LITEST_ANY, params);
-		litest_add_parametrized(touchpad_multitap_n_drag_tap, LITEST_TOUCHPAD, LITEST_ANY, params);
-		litest_add_parametrized(touchpad_multitap_n_drag_move, LITEST_TOUCHPAD, LITEST_ANY, params);
-		litest_add_parametrized(touchpad_multitap_n_drag_2fg, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
-		litest_add_parametrized(touchpad_multitap_n_drag_click, LITEST_CLICKPAD, LITEST_ANY, params);
-
-		litest_add_parametrized(touchpad_drag_disabled_multitap_no_drag, LITEST_TOUCHPAD, LITEST_ANY, params);
-	}
-
-	litest_with_parameters(params, "fingers", 'i', 3, 1, 2, 3,
-				       "taps", 'i', 3, 1, 2, 3) {
-		litest_add_parametrized(touchpad_multitap_n_drag_high_delay, LITEST_TOUCHPAD, LITEST_ANY, params);
-	}
-
 	litest_with_parameters(params, "fingers", 'i', 3, 1, 2, 3) {
 		litest_add_parametrized(touchpad_tap_n_drag_click, LITEST_CLICKPAD, LITEST_ANY, params);
 		litest_add_parametrized(touchpad_tap_n_drag_draglock_tap_click, LITEST_CLICKPAD, LITEST_ANY, params);
@@ -5673,11 +6282,15 @@ TEST_COLLECTION(touchpad_tap_drag)
 		litest_add_parametrized(touchpad_tap_n_drag_draglock_2fg_scroll, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH | LITEST_CIRCULAR_TOUCHPAD, params);
 		litest_add_parametrized(touchpad_tap_n_drag_3fg_btntool, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_APPLE_CLICKPAD, params);
 		litest_add_parametrized(touchpad_tap_n_drag_3fg, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
-		litest_add_parametrized(touchpad_tap_n_drag_3fg_swipe, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
 		litest_add_parametrized(touchpad_tap_n_drag_draglock_3fg_swipe, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
 		litest_add_parametrized(touchpad_tap_n_drag_draglock, LITEST_TOUCHPAD, LITEST_ANY, params);
 		litest_add_parametrized(touchpad_tap_n_drag_draglock_timeout, LITEST_TOUCHPAD, LITEST_ANY, params);
 		litest_add_parametrized(touchpad_tap_n_drag_draglock_sticky, LITEST_TOUCHPAD, LITEST_ANY, params);
+	}
+	litest_with_parameters(params, "fingers", 'i', 3, 1, 2, 3,
+			      "map", 'I', 2, litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LRM, "LRM"),
+					     litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LRN, "LRN")) {
+		litest_add_parametrized(touchpad_tap_n_drag_3fg_swipe, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
 	}
 
 	litest_with_parameters(params,
@@ -5707,6 +6320,37 @@ TEST_COLLECTION(touchpad_tap_drag)
 	litest_add(touchpad_drag_config_invalid, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_drag_config_unsupported, LITEST_ANY, LITEST_TOUCHPAD);
 	litest_add(touchpad_drag_config_enabledisable, LITEST_TOUCHPAD, LITEST_ANY);
+
+	litest_with_parameters(params, "fingers", 'i', 3, 1, 2, 3, "max_drag_fingers", 'i', 3, 1, 2, 3) {
+		litest_add_parametrized(touchpad_multi_finger_drag, LITEST_TOUCHPAD, LITEST_ANY, params);
+		litest_add_parametrized(touchpad_multi_finger_drag_immediate, LITEST_TOUCHPAD, LITEST_ANY, params);
+	}
+	litest_add(touchpad_multi_finger_drag_config_invalid, LITEST_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_multi_finger_drag_config_unsupported, LITEST_ANY, LITEST_TOUCHPAD);
+	litest_add(touchpad_multi_finger_drag_config_enabledisable, LITEST_TOUCHPAD, LITEST_ANY);
+	/* clang-format on */
+}
+
+TEST_COLLECTION(touchpad_tap_multitap_drag)
+{
+	/* clang-format off */
+	litest_with_parameters(params, "fingers", 'i', 3, 1, 2, 3,
+				       "taps", 'i', 3, 3, 4, 5) {
+		litest_add_parametrized(touchpad_multitap_n_drag_tap_click, LITEST_CLICKPAD, LITEST_ANY, params);
+
+		litest_add_parametrized(touchpad_multitap_n_drag_timeout, LITEST_TOUCHPAD, LITEST_ANY, params);
+		litest_add_parametrized(touchpad_multitap_n_drag_tap, LITEST_TOUCHPAD, LITEST_ANY, params);
+		litest_add_parametrized(touchpad_multitap_n_drag_move, LITEST_TOUCHPAD, LITEST_ANY, params);
+		litest_add_parametrized(touchpad_multitap_n_drag_2fg, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH, params);
+		litest_add_parametrized(touchpad_multitap_n_drag_click, LITEST_CLICKPAD, LITEST_ANY, params);
+
+		litest_add_parametrized(touchpad_drag_disabled_multitap_no_drag, LITEST_TOUCHPAD, LITEST_ANY, params);
+	}
+
+	litest_with_parameters(params, "fingers", 'i', 3, 1, 2, 3,
+				       "taps", 'i', 3, 1, 2, 3) {
+		litest_add_parametrized(touchpad_multitap_n_drag_high_delay, LITEST_TOUCHPAD, LITEST_ANY, params);
+	}
 	/* clang-format on */
 }
 
@@ -5762,5 +6406,12 @@ TEST_COLLECTION(touchpad_tap_palm)
 	litest_add(touchpad_tap_palm_click_then_tap, LITEST_CLICKPAD, LITEST_ANY);
 	litest_add(touchpad_tap_palm_dwt_tap, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_tap_palm_3fg_start, LITEST_TOUCHPAD, LITEST_ANY);
+	litest_with_parameters(params, "which", 'u', 3, FORMER_PALM_MOVE_ONLY, FORMER_PALM_1FG_TAP, FORMER_PALM_2FG_TAP){
+		litest_add_parametrized(touchpad_tap_palm_edge_move_tap, LITEST_TOUCHPAD, LITEST_ANY, params);
+	}
+
+	litest_with_parameters(params, "which", 'u', 4, FORMER_PALM_TOOL_RELEASE_IMMEDIATELY, FORMER_PALM_TOOL_RELEASE_LATER, FORMER_PALM_1FG_TAP, FORMER_PALM_2FG_TAP){
+		litest_add_parametrized(touchpad_tap_palm_tool_type_stops_being_palm, LITEST_TOUCHPAD, LITEST_ANY, params);
+	}
 	/* clang-format on */
 }

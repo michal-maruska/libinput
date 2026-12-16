@@ -81,6 +81,7 @@ enum evdev_device_tags {
 	EVDEV_TAG_TABLET_TOUCHPAD = bit(9),
 	EVDEV_TAG_VIRTUAL = bit(10),
 	EVDEV_TAG_KEYPAD_SLIDE_SWITCH = bit(11),
+	EVDEV_TAG_CAMERA_LENS_COVER_SWITCH = bit(12),
 };
 
 enum evdev_middlebutton_state {
@@ -159,6 +160,17 @@ enum evdev_debounce_state {
 	 */
 	DEBOUNCE_ACTIVE,
 };
+
+enum evdev_click_lock_state {
+	CLICK_LOCK_STATE_IDLE = 100,
+	CLICK_LOCK_STATE_FIRST_IS_DOWN,          /* held, before the timeout */
+	CLICK_LOCK_STATE_FIRST_IS_DOWN_LOCKABLE, /* held, after the timeout */
+	CLICK_LOCK_STATE_LOCKED,                 /* up, logically down */
+	CLICK_LOCK_STATE_IS_DOWN_WHILE_LOCKED,   /* unlocking press down */
+};
+
+/* How many different buttons can be configured to lock */
+#define CLICK_LOCK_MAX_BUTTONS 32
 
 enum evdev_arbitration_state {
 	ARBITRATION_NOT_ACTIVE,
@@ -281,6 +293,25 @@ struct evdev_device {
 		uint32_t button_mask;
 		usec_t first_event_time;
 	} middlebutton;
+
+	struct {
+		struct libinput_device_config_click_lock config;
+		/* Config changes apply immediately, no want_* */
+		enum libinput_config_click_lock_mode mode;
+		/* evdev codes of the buttons that can lock */
+		uint32_t buttons[CLICK_LOCK_MAX_BUTTONS];
+		size_t nbuttons;
+		usec_t timeout;
+		double threshold;    /* mm */
+		double threshold_sq; /* squared distance, device units */
+
+		enum evdev_click_lock_state state;
+		/* The button that is held or locked, or whose unlocking
+		 * press is down. Not used in IDLE. */
+		evdev_usage_t button;
+		usec_t deadline;                  /* press time + timeout */
+		struct device_float_coords moved; /* since the press */
+	} click_lock;
 };
 
 static inline struct evdev_device *
@@ -561,6 +592,11 @@ evdev_pointer_notify_physical_button(struct evdev_device *device,
 				     usec_t time,
 				     evdev_usage_t button,
 				     enum libinput_button_state state);
+void
+evdev_pointer_post_button(struct evdev_device *device,
+			  usec_t time,
+			  evdev_usage_t button,
+			  enum libinput_button_state state);
 
 void
 evdev_init_natural_scroll(struct evdev_device *device);
@@ -568,6 +604,9 @@ evdev_init_natural_scroll(struct evdev_device *device);
 void
 evdev_init_button_scroll(struct evdev_device *device,
 			 void (*change_scroll_method)(struct evdev_device *));
+
+void
+evdev_reset_button_scroll(struct evdev_device *device, usec_t time);
 
 void
 evdev_set_button_scroll_lock_enabled(struct evdev_device *device, bool enabled);
@@ -624,6 +663,9 @@ evdev_middlebutton_filter_button(struct evdev_device *device,
 				 enum libinput_button_state state);
 
 void
+evdev_middlebutton_reset(struct evdev_device *device, usec_t time);
+
+void
 evdev_init_middlebutton(struct evdev_device *device, bool enabled, bool want_config);
 
 enum libinput_config_middle_emulation_state
@@ -634,6 +676,59 @@ evdev_middlebutton_is_available(struct libinput_device *device);
 
 enum libinput_config_middle_emulation_state
 evdev_middlebutton_get_default(struct libinput_device *device);
+
+void
+evdev_init_click_lock(struct evdev_device *device);
+
+/* Whether this device has click lock at all */
+static inline bool
+evdev_click_lock_is_available(const struct evdev_device *device)
+{
+	return device->base.config.click_lock != NULL;
+}
+
+bool
+evdev_click_lock_filter_button(struct evdev_device *device,
+			       usec_t time,
+			       evdev_usage_t button,
+			       enum libinput_button_state state);
+
+void
+evdev_click_lock_handle_motion(struct evdev_device *device,
+			       usec_t time,
+			       const struct device_float_coords *delta);
+
+void
+evdev_click_lock_reset(struct evdev_device *device, usec_t time);
+
+/* Whether a hold is in progress, which motion of the device can end */
+static inline bool
+evdev_click_lock_wants_motion(const struct evdev_device *device)
+{
+	if (!evdev_click_lock_is_available(device))
+		return false;
+
+	switch (device->click_lock.state) {
+	case CLICK_LOCK_STATE_FIRST_IS_DOWN:
+	case CLICK_LOCK_STATE_FIRST_IS_DOWN_LOCKABLE:
+		return true;
+	case CLICK_LOCK_STATE_IDLE:
+	case CLICK_LOCK_STATE_LOCKED:
+	case CLICK_LOCK_STATE_IS_DOWN_WHILE_LOCKED:
+		break;
+	}
+
+	return false;
+}
+
+/* A locked button is logically down: config changes that wait until all
+ * buttons are up must wait for it too. */
+static inline bool
+evdev_click_lock_is_locked(const struct evdev_device *device)
+{
+	return evdev_click_lock_is_available(device) &&
+	       device->click_lock.state == CLICK_LOCK_STATE_LOCKED;
+}
 
 static inline struct phys_coords
 evdev_convert_xy_to_mm(const struct evdev_device *device, int x, int y)

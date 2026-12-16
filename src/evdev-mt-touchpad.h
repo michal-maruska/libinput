@@ -189,6 +189,15 @@ enum tp_thumb_state {
 	THUMB_STATE_DEAD,
 };
 
+enum tp_hysteresis_state {
+	/* Off, but wobble detection may switch it on */
+	HYSTERESIS_STATE_INACTIVE = 0,
+	HYSTERESIS_STATE_ACTIVE,
+	/* Disabled by a plugin or the AttrTouchpadHysteresis=0 quirk,
+	 * never switched on again */
+	HYSTERESIS_STATE_DISABLED,
+};
+
 enum tp_jump_state {
 	JUMP_STATE_IGNORE = 0,
 	JUMP_STATE_EXPECT_FIRST,
@@ -275,6 +284,7 @@ struct tp_touch {
 		struct {
 			enum tp_circular_scroll_touch_state state;
 			double prev_angle; /* radians, from center */
+			bool is_scrolling; /* true after the first scroll event */
 		} circular;
 	} scroll;
 
@@ -360,7 +370,7 @@ struct tp_dispatch {
 	} touch_size;
 
 	struct {
-		bool enabled;
+		enum tp_hysteresis_state state;
 		struct device_coords margin;
 		unsigned int other_event_count;
 		usec_t last_motion_time;
@@ -471,6 +481,7 @@ struct tp_dispatch {
 		enum libinput_config_tap_button_map want_map;
 
 		bool drag_enabled;
+		size_t max_drag_fingers;
 		enum libinput_config_drag_lock_state drag_lock;
 
 		unsigned int nfingers_down; /* number of fingers down for tapping (excl.

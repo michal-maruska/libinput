@@ -35,9 +35,10 @@ options exposed by libinput are:
 - a toggle to enable/disable tapping
 - a toggle to enable/disable tap-and-drag, see :ref:`tapndrag`.
 - a toggle to enable/disable tap-and-drag drag lock, see :ref:`tapndrag`
-- The default order is 1, 2, 3 finger tap mapping to left, right, middle
-  click, respectively. This order can be changed to left, middle, right click,
-  respectively.
+- One-, two- and three-finger taps map to left, right and middle click by
+  default. Other mappings are left/middle/right and left/right/none.
+  Left/right/none disables three-finger tap and its tap-and-drag while keeping
+  one- and two-finger taps.
 
 Tapping is usually available on touchpads and the touchpad part of external
 graphics tablets. Tapping is usually **not** available on touch screens,
@@ -135,6 +136,16 @@ Middle button emulation converts a simultaneous left and right button click
 into a middle button. The emulation can be enabled or disabled. Middle
 button emulation is usually enabled when the device does not provide a
 middle button.
+
+------------------------------------------------------------------------------
+Click lock
+------------------------------------------------------------------------------
+
+Click lock keeps a button logically down after the physical release if it
+was held without moving for longer than a timeout, the next button press
+releases it. See :ref:`click_lock` for details on how this feature works.
+The click lock mode, the timeout, the buttons that can be locked and a
+motion threshold can be configured. Click lock is disabled by default.
 
 ------------------------------------------------------------------------------
 Click method

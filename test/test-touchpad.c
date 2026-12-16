@@ -139,9 +139,16 @@ START_TEST(touchpad_2fg_scroll)
 {
 	struct litest_device *dev = litest_current_device();
 	struct libinput *li = dev->libinput;
+	enum libinput_config_tap_button_map map =
+		litest_test_param_get_i32(test_env->params, "map");
 
 	if (!litest_has_2fg_scroll(dev))
 		return LITEST_NOT_APPLICABLE;
+
+	if (map == LIBINPUT_CONFIG_TAP_MAP_LRN) {
+		litest_enable_tap(dev->libinput_device);
+		litest_set_tap_map(dev->libinput_device, map);
+	}
 
 	litest_enable_2fg_scroll(dev);
 	litest_disable_hold_gestures(dev->libinput_device);
@@ -617,20 +624,16 @@ END_TEST
 START_TEST(touchpad_scroll_natural_enable_config)
 {
 	struct litest_device *dev = litest_current_device();
-	enum libinput_config_status status;
-
-	status = libinput_device_config_scroll_set_natural_scroll_enabled(
+	litest_assert_config(libinput_device_config_scroll_set_natural_scroll_enabled(
 		dev->libinput_device,
-		1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		1));
 	litest_assert_int_eq(libinput_device_config_scroll_get_natural_scroll_enabled(
 				     dev->libinput_device),
 			     1);
 
-	status = libinput_device_config_scroll_set_natural_scroll_enabled(
+	litest_assert_config(libinput_device_config_scroll_set_natural_scroll_enabled(
 		dev->libinput_device,
-		0);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		0));
 	litest_assert_int_eq(libinput_device_config_scroll_get_natural_scroll_enabled(
 				     dev->libinput_device),
 			     0);
@@ -883,9 +886,9 @@ START_TEST(touchpad_scroll_defaults)
 	method = libinput_device_config_scroll_get_default_method(device);
 	litest_assert_int_eq(method, expected);
 
-	status = libinput_device_config_scroll_set_method(device,
-							  LIBINPUT_CONFIG_SCROLL_EDGE);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(
+		libinput_device_config_scroll_set_method(device,
+							 LIBINPUT_CONFIG_SCROLL_EDGE));
 	status = libinput_device_config_scroll_set_method(device,
 							  LIBINPUT_CONFIG_SCROLL_2FG);
 
@@ -1423,18 +1426,15 @@ START_TEST(touchpad_circular_scroll_method_change)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *device = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	litest_enable_circular_scroll(dev);
 	litest_drain_events(li);
 
 	/* Switch the method to NO_SCROLL. A ring gesture should no
 	 * longer produce scroll events; with circular scroll disabled
 	 * the ring touch falls back to ordinary pointer motion. */
-	status = libinput_device_config_scroll_set_method(
+	litest_assert_config(libinput_device_config_scroll_set_method(
 		device,
-		LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_SCROLL_NO_SCROLL));
 
 	litest_touch_down(dev, 0, 90, 50);
 	litest_touch_move_to(dev, 0, 90, 50, 50, 90, 10);
@@ -1446,10 +1446,9 @@ START_TEST(touchpad_circular_scroll_method_change)
 
 	/* Switch back to CIRCULAR. The same gesture must now produce
 	 * scroll events again. */
-	status = libinput_device_config_scroll_set_method(
+	litest_assert_config(libinput_device_config_scroll_set_method(
 		device,
-		LIBINPUT_CONFIG_SCROLL_CIRCULAR);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_SCROLL_CIRCULAR));
 
 	litest_touch_down(dev, 0, 90, 50);
 	litest_touch_move_to(dev, 0, 90, 50, 50, 90, 10);
@@ -1457,6 +1456,189 @@ START_TEST(touchpad_circular_scroll_method_change)
 
 	litest_dispatch(li);
 	litest_assert_only_axis_events(li, LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
+}
+END_TEST
+
+/* Distance from the center to the inner edge of the ring, in percent
+ * of the axis. Same geometry as tp_circular_scroll_init(): the 8mm ring
+ * starts 5mm inside the axis edge. The inner disc is at least half the
+ * radius. */
+static double
+touchpad_circular_scroll_ring_inner_pct(struct litest_device *dev)
+{
+	const struct input_absinfo *abs = libevdev_get_abs_info(dev->evdev, ABS_X);
+	int range = abs->maximum - abs->minimum;
+	int radius = range / 2;
+	int margin = 5 * abs->resolution;
+	int ring = 8 * abs->resolution;
+	int reachable = max(radius - margin, radius / 2);
+	int inner = max(reachable - ring, radius / 2);
+
+	return 100.0 * inner / range;
+}
+
+/* Drain the queue and count scroll and motion events. Set *nstops to
+ * the number of zero scroll events. Set *last_scroll to the value of
+ * the last vertical scroll event, or NAN. */
+static void
+touchpad_circular_scroll_count_events(struct libinput *li,
+				      int *nscroll,
+				      int *nmotion,
+				      int *nstops,
+				      double *last_scroll)
+{
+	struct libinput_event *event;
+
+	*nscroll = *nmotion = *nstops = 0;
+	*last_scroll = NAN;
+
+	libinput_dispatch(li);
+	while ((event = libinput_get_event(li)) != NULL) {
+		enum libinput_event_type type = libinput_event_get_type(event);
+
+		if (type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER) {
+			struct libinput_event_pointer *p =
+				libinput_event_get_pointer_event(event);
+			double v = libinput_event_pointer_get_scroll_value(
+				p,
+				LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+			(*nscroll)++;
+			if (v == 0.0)
+				(*nstops)++;
+			*last_scroll = v;
+		} else if (type == LIBINPUT_EVENT_POINTER_MOTION) {
+			(*nmotion)++;
+		}
+		libinput_event_destroy(event);
+	}
+}
+
+START_TEST(touchpad_circular_scroll_ring_reachable)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	double inner = touchpad_circular_scroll_ring_inner_pct(dev);
+	int nscroll, nmotion, nstops;
+	double last;
+
+	litest_enable_circular_scroll(dev);
+	litest_drain_events(li);
+
+	/* A touch just outside the inner edge of the ring must scroll.
+	 * This position is inside the area a finger can reach. */
+	litest_touch_down(dev, 0, 50 + inner + 1, 50);
+	litest_touch_move_to(dev, 0, 50 + inner + 1, 50, 50, 50 + inner + 1, 10);
+	litest_touch_up(dev, 0);
+
+	touchpad_circular_scroll_count_events(li, &nscroll, &nmotion, &nstops, &last);
+	litest_assert_int_gt(nscroll, 1);
+	litest_assert_int_eq(nmotion, 0);
+	litest_drain_events(li);
+
+	/* A touch just inside the inner edge is a pointer touch. */
+	litest_touch_down(dev, 0, 50 + inner - 2, 50);
+	litest_touch_move_to(dev, 0, 50 + inner - 2, 50, 50, 50 + inner - 2, 10);
+	litest_touch_up(dev, 0);
+
+	touchpad_circular_scroll_count_events(li, &nscroll, &nmotion, &nstops, &last);
+	litest_assert_int_eq(nscroll, 0);
+	litest_assert_int_gt(nmotion, 0);
+}
+END_TEST
+
+START_TEST(touchpad_circular_scroll_stop_event)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	int nscroll, nmotion, nstops;
+	double last;
+
+	litest_enable_circular_scroll(dev);
+	litest_drain_events(li);
+
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 50, 90, 10);
+	litest_touch_up(dev, 0);
+
+	/* When a scrolling finger lifts, the last event must be one
+	 * zero scroll event. Clients use it to end kinetic scroll. */
+	touchpad_circular_scroll_count_events(li, &nscroll, &nmotion, &nstops, &last);
+	litest_assert_int_gt(nscroll, 1);
+	litest_assert_int_eq(nstops, 1);
+	litest_assert_double_eq(last, 0.0);
+	litest_drain_events(li);
+
+	/* A radial drag on the ring does not scroll. It must not send
+	 * a stop event. */
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 75, 50, 10);
+	litest_touch_up(dev, 0);
+
+	touchpad_circular_scroll_count_events(li, &nscroll, &nmotion, &nstops, &last);
+	litest_assert_int_eq(nscroll, 0);
+}
+END_TEST
+
+START_TEST(touchpad_circular_scroll_multifinger)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	int nscroll, nmotion, nstops;
+	double last;
+
+	litest_enable_circular_scroll(dev);
+	litest_drain_events(li);
+
+	/* Circular scroll is a one-finger gesture. Two fingers on the
+	 * ring must go to the gesture code, also when they start in
+	 * different frames. Neither finger must scroll. */
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_down(dev, 1, 50, 90);
+	litest_touch_move_two_touches(dev, 90, 50, 50, 90, -20, -20, 10);
+	litest_touch_up(dev, 0);
+	litest_touch_up(dev, 1);
+
+	touchpad_circular_scroll_count_events(li, &nscroll, &nmotion, &nstops, &last);
+	litest_assert_int_eq(nscroll, 0);
+	litest_drain_events(li);
+
+	/* A ring touch that scrolls continues to scroll when a second
+	 * finger starts on the inner disc. */
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 70, 70, 5);
+	litest_touch_down(dev, 1, 50, 50);
+	litest_touch_move_to(dev, 0, 70, 70, 50, 90, 5);
+	litest_touch_up(dev, 0);
+	litest_touch_up(dev, 1);
+
+	touchpad_circular_scroll_count_events(li, &nscroll, &nmotion, &nstops, &last);
+	litest_assert_int_gt(nscroll, 5);
+	litest_assert_int_eq(nstops, 1);
+}
+END_TEST
+
+START_TEST(touchpad_circular_scroll_tap_enabled)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+	int nscroll, nmotion, nstops;
+	double last;
+
+	litest_enable_circular_scroll(dev);
+	litest_enable_tap(dev->libinput_device);
+	litest_drain_events(li);
+
+	/* Tap-to-click holds back the first frames of a touch and stops
+	 * the scroll methods. This must not remove the zone of a ring
+	 * touch that has not scrolled yet. */
+	litest_touch_down(dev, 0, 90, 50);
+	litest_touch_move_to(dev, 0, 90, 50, 50, 90, 10);
+	litest_touch_up(dev, 0);
+
+	touchpad_circular_scroll_count_events(li, &nscroll, &nmotion, &nstops, &last);
+	litest_assert_int_gt(nscroll, 1);
+	litest_assert_int_eq(nmotion, 0);
+	litest_assert_int_eq(nstops, 1);
 }
 END_TEST
 
@@ -2028,6 +2210,69 @@ START_TEST(touchpad_palm_detect_tool_palm_stale_after_sendevents)
 }
 END_TEST
 
+START_TEST(touchpad_palm_detect_tool_palm_stale_slot_after_sendevents)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+
+	if (!touchpad_has_tool_palm(dev))
+		return LITEST_NOT_APPLICABLE;
+
+	if (!litest_has_2fg_scroll(dev))
+		return LITEST_NOT_APPLICABLE;
+
+	litest_enable_2fg_scroll(dev);
+	litest_disable_hold_gestures(dev->libinput_device);
+	litest_drain_events(li);
+
+	/* Two fingers down and up, kernel slot is 1 after this */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_touch_down(dev, 1, 70, 70);
+	litest_touch_up(dev, 0);
+	litest_touch_up(dev, 1);
+	litest_drain_events(li);
+
+	/* Disable the device, put a palm in slot 0. The kernel
+	 * slot is now 0, tool type in slot 0 is palm. */
+	litest_sendevents_off(dev);
+	litest_touch_down(dev, 0, 30, 80);
+	litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
+	litest_event(dev, EV_SYN, SYN_REPORT, 0);
+	litest_touch_up(dev, 0);
+	litest_sendevents_on(dev);
+	litest_drain_events(li);
+
+	/* 2fg scroll. The first event will arrive without
+	   ABS_MT_SLOT (kernel is on 0 from the above event). */
+	litest_with_event_frame(dev) {
+		litest_touch_down(dev, 0, 50.1, 50.1);
+		litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+	}
+	litest_dispatch(li);
+	litest_with_event_frame(dev) {
+		litest_touch_down(dev, 1, 70.1, 70.1);
+		litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+	}
+	litest_touch_move_two_touches(dev, 50, 50, 70, 70, 0, 20, 20);
+	litest_touch_up(dev, 0);
+	litest_touch_up(dev, 1);
+	litest_dispatch(li);
+	litest_assert_scroll(li,
+			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
+			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
+			     1);
+	litest_assert_empty_queue(li);
+
+	/* A new single finger in slot 0 must not be treated as palm */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_event(dev, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+	litest_event(dev, EV_SYN, SYN_REPORT, 0);
+	litest_touch_move_to(dev, 0, 50, 50, 70, 70, 10);
+	litest_touch_up(dev, 0);
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+}
+END_TEST
+
 START_TEST(touchpad_palm_detect_tool_palm_tap_after)
 {
 	struct litest_device *dev = litest_current_device();
@@ -2574,14 +2819,11 @@ START_TEST(touchpad_left_handed)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	if (libevdev_get_id_vendor(dev->evdev) == VENDOR_ID_APPLE &&
 	    libevdev_get_id_product(dev->evdev) == PRODUCT_ID_APPLE_APPLETOUCH)
 		return LITEST_NOT_APPLICABLE;
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_drain_events(li);
 	litest_button_click(dev, BTN_LEFT, 1);
@@ -2626,13 +2868,10 @@ START_TEST(touchpad_left_handed_clickpad)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	if (!libinput_device_config_left_handed_is_available(d))
 		return LITEST_NOT_APPLICABLE;
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_drain_events(li);
 	litest_touch_down(dev, 0, 10, 90);
@@ -2668,13 +2907,10 @@ START_TEST(touchpad_left_handed_clickfinger)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	if (!libinput_device_config_left_handed_is_available(d))
 		return LITEST_NOT_APPLICABLE;
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_drain_events(li);
 	litest_touch_down(dev, 0, 10, 90);
@@ -2704,16 +2940,13 @@ START_TEST(touchpad_left_handed_tapping)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	if (!libinput_device_config_left_handed_is_available(d))
 		return LITEST_NOT_APPLICABLE;
 
 	litest_enable_tap(dev->libinput_device);
 	litest_disable_hold_gestures(dev->libinput_device);
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_drain_events(li);
 
@@ -2732,16 +2965,13 @@ START_TEST(touchpad_left_handed_tapping_2fg)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	if (!libinput_device_config_left_handed_is_available(d))
 		return LITEST_NOT_APPLICABLE;
 
 	litest_enable_tap(dev->libinput_device);
 	litest_disable_hold_gestures(dev->libinput_device);
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_drain_events(li);
 
@@ -2762,8 +2992,6 @@ START_TEST(touchpad_left_handed_delayed)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	if (!libinput_device_config_left_handed_is_available(d))
 		return LITEST_NOT_APPLICABLE;
 
@@ -2771,8 +2999,7 @@ START_TEST(touchpad_left_handed_delayed)
 	litest_button_click(dev, BTN_LEFT, 1);
 	litest_dispatch(li);
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_button_click(dev, BTN_LEFT, 0);
 
@@ -2785,8 +3012,7 @@ START_TEST(touchpad_left_handed_delayed)
 	litest_button_click(dev, BTN_LEFT, 1);
 	litest_dispatch(li);
 
-	status = libinput_device_config_left_handed_set(d, 0);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 0));
 
 	litest_button_click(dev, BTN_RIGHT, 0);
 	litest_button_click(dev, BTN_LEFT, 0);
@@ -2803,8 +3029,6 @@ START_TEST(touchpad_left_handed_clickpad_delayed)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
-
 	if (!libinput_device_config_left_handed_is_available(d))
 		return LITEST_NOT_APPLICABLE;
 
@@ -2813,8 +3037,7 @@ START_TEST(touchpad_left_handed_clickpad_delayed)
 	litest_button_click(dev, BTN_LEFT, 1);
 	litest_dispatch(li);
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_button_click(dev, BTN_LEFT, 0);
 	litest_touch_up(dev, 0);
@@ -2828,8 +3051,7 @@ START_TEST(touchpad_left_handed_clickpad_delayed)
 	litest_button_click(dev, BTN_LEFT, 1);
 	litest_dispatch(li);
 
-	status = libinput_device_config_left_handed_set(d, 0);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 0));
 
 	litest_button_click(dev, BTN_LEFT, 0);
 	litest_touch_up(dev, 0);
@@ -2853,15 +3075,13 @@ START_TEST(touchpad_left_handed_rotation)
 	struct litest_device *dev = litest_current_device();
 	struct libinput_device *d = dev->libinput_device;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
 	struct libinput_event *event;
 	bool rotate = touchpad_has_rotation(dev->evdev);
 
 	if (!libinput_device_config_left_handed_is_available(d))
 		return LITEST_NOT_APPLICABLE;
 
-	status = libinput_device_config_left_handed_set(d, 1);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_left_handed_set(d, 1));
 
 	litest_drain_events(li);
 
@@ -3554,13 +3774,10 @@ START_TEST(touchpad_trackpoint_mb_click)
 	struct litest_device *touchpad = litest_current_device();
 	struct litest_device *trackpoint;
 	struct libinput *li = touchpad->libinput;
-	enum libinput_config_status status;
-
 	trackpoint = litest_add_device(li, LITEST_TRACKPOINT);
-	status = libinput_device_config_scroll_set_method(
+	litest_assert_config(libinput_device_config_scroll_set_method(
 		trackpoint->libinput_device,
-		LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN));
 
 	litest_drain_events(li);
 	litest_button_click_debounced(touchpad, li, BTN_2, true); /* middle */
@@ -4252,10 +4469,9 @@ START_TEST(touchpad_dwt_type)
 	litest_drain_events(li);
 
 	if (timeout) {
-		auto status = libinput_device_config_dwt_set_timeout(
+		litest_assert_config(libinput_device_config_dwt_set_timeout(
 			touchpad->libinput_device,
-			timeout);
-		litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+			timeout));
 	}
 
 	for (i = 0; i < 5; i++) {
@@ -5171,19 +5387,18 @@ START_TEST(touchpad_dwt_config_default_on)
 	uint32_t timeout = libinput_device_config_dwt_get_timeout(device);
 	litest_assert_int_eq(timeout, 500U);
 
-	status = libinput_device_config_dwt_set_enabled(device,
-							LIBINPUT_CONFIG_DWT_ENABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
-	status = libinput_device_config_dwt_set_enabled(device,
-							LIBINPUT_CONFIG_DWT_DISABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(
+		libinput_device_config_dwt_set_enabled(device,
+						       LIBINPUT_CONFIG_DWT_ENABLED));
+	litest_assert_config(
+		libinput_device_config_dwt_set_enabled(device,
+						       LIBINPUT_CONFIG_DWT_DISABLED));
 
 	status = libinput_device_config_dwt_set_enabled(device, 3);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
 
 	/* Configurable even if disabled */
-	status = libinput_device_config_dwt_set_timeout(device, 600);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(libinput_device_config_dwt_set_timeout(device, 600));
 	timeout = libinput_device_config_dwt_get_timeout(device);
 	litest_assert_int_eq(timeout, 600U);
 
@@ -5230,12 +5445,12 @@ START_TEST(touchpad_dwtp_config_default_on)
 	state = libinput_device_config_dwtp_get_default_enabled(device);
 	litest_assert_enum_eq(state, LIBINPUT_CONFIG_DWTP_ENABLED);
 
-	status = libinput_device_config_dwtp_set_enabled(device,
-							 LIBINPUT_CONFIG_DWTP_ENABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
-	status = libinput_device_config_dwtp_set_enabled(device,
-							 LIBINPUT_CONFIG_DWTP_DISABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(
+		libinput_device_config_dwtp_set_enabled(device,
+							LIBINPUT_CONFIG_DWTP_ENABLED));
+	litest_assert_config(
+		libinput_device_config_dwtp_set_enabled(device,
+							LIBINPUT_CONFIG_DWTP_DISABLED));
 
 	status = libinput_device_config_dwtp_set_enabled(device, 3);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
@@ -5258,9 +5473,9 @@ START_TEST(touchpad_dwt_config_default_off)
 	status = libinput_device_config_dwt_set_enabled(device,
 							LIBINPUT_CONFIG_DWT_ENABLED);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
-	status = libinput_device_config_dwt_set_enabled(device,
-							LIBINPUT_CONFIG_DWT_DISABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(
+		libinput_device_config_dwt_set_enabled(device,
+						       LIBINPUT_CONFIG_DWT_DISABLED));
 
 	status = libinput_device_config_dwt_set_enabled(device, 3);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
@@ -5283,9 +5498,9 @@ START_TEST(touchpad_dwtp_config_default_off)
 	status = libinput_device_config_dwtp_set_enabled(device,
 							 LIBINPUT_CONFIG_DWTP_ENABLED);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_UNSUPPORTED);
-	status = libinput_device_config_dwtp_set_enabled(device,
-							 LIBINPUT_CONFIG_DWTP_DISABLED);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+	litest_assert_config(
+		libinput_device_config_dwtp_set_enabled(device,
+							LIBINPUT_CONFIG_DWTP_DISABLED));
 
 	status = libinput_device_config_dwtp_set_enabled(device, 3);
 	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_INVALID);
@@ -5295,19 +5510,17 @@ END_TEST
 static inline void
 disable_dwt(struct litest_device *dev)
 {
-	enum libinput_config_status status, expected = LIBINPUT_CONFIG_STATUS_SUCCESS;
-	status = libinput_device_config_dwt_set_enabled(dev->libinput_device,
-							LIBINPUT_CONFIG_DWT_DISABLED);
-	litest_assert_int_eq(status, expected);
+	litest_assert_config(
+		libinput_device_config_dwt_set_enabled(dev->libinput_device,
+						       LIBINPUT_CONFIG_DWT_DISABLED));
 }
 
 static inline void
 enable_dwt(struct litest_device *dev)
 {
-	enum libinput_config_status status, expected = LIBINPUT_CONFIG_STATUS_SUCCESS;
-	status = libinput_device_config_dwt_set_enabled(dev->libinput_device,
-							LIBINPUT_CONFIG_DWT_ENABLED);
-	litest_assert_int_eq(status, expected);
+	litest_assert_config(
+		libinput_device_config_dwt_set_enabled(dev->libinput_device,
+						       LIBINPUT_CONFIG_DWT_ENABLED));
 }
 
 START_TEST(touchpad_dwt_disabled)
@@ -5592,7 +5805,7 @@ START_TEST(touchpad_dwt_remove_kbd_while_active)
 	if (!has_disable_while_typing(touchpad))
 		return LITEST_NOT_APPLICABLE;
 
-	litest_enable_tap(touchpad->libinput_device);
+	litest_disable_tap(touchpad->libinput_device);
 	enable_dwt(touchpad);
 	litest_disable_hold_gestures(touchpad->libinput_device);
 
@@ -6521,16 +6734,14 @@ START_TEST(touchpad_disabled_on_mouse)
 	struct litest_device *dev = litest_current_device();
 	struct litest_device *mouse;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
 	bool suspend = litest_test_param_get_bool(test_env->params, "suspend");
 
 	litest_drain_events(li);
 	litest_disable_hold_gestures(dev->libinput_device);
 
-	status = libinput_device_config_send_events_set_mode(
+	litest_assert_config(libinput_device_config_send_events_set_mode(
 		dev->libinput_device,
-		LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE));
 
 	litest_touch_down(dev, 0, 20, 30);
 	litest_touch_move_to(dev, 0, 20, 30, 90, 30, 10);
@@ -6559,10 +6770,9 @@ START_TEST(touchpad_disabled_on_mouse)
 
 	if (suspend) {
 		/* Disable external mouse -> expect touchpad events */
-		status = libinput_device_config_send_events_set_mode(
+		litest_assert_config(libinput_device_config_send_events_set_mode(
 			mouse->libinput_device,
-			LIBINPUT_CONFIG_SEND_EVENTS_DISABLED);
-		litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+			LIBINPUT_CONFIG_SEND_EVENTS_DISABLED));
 
 		litest_touch_down(dev, 0, 20, 30);
 		litest_touch_move_to(dev, 0, 20, 30, 90, 30, 10);
@@ -6585,7 +6795,6 @@ START_TEST(touchpad_disabled_double_mouse)
 	struct litest_device *dev = litest_current_device();
 	struct litest_device *nonsending_mouse, *sending_mouse;
 	struct libinput *li = dev->libinput;
-	enum libinput_config_status status;
 	bool suspend_nonsending =
 		litest_test_param_get_bool(test_env->params, "suspend-nonsending");
 	int32_t remove = litest_test_param_get_i32(test_env->params, "remove");
@@ -6593,10 +6802,9 @@ START_TEST(touchpad_disabled_double_mouse)
 	litest_drain_events(li);
 	litest_disable_hold_gestures(dev->libinput_device);
 
-	status = libinput_device_config_send_events_set_mode(
+	litest_assert_config(libinput_device_config_send_events_set_mode(
 		dev->libinput_device,
-		LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE);
-	litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+		LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE));
 
 	litest_touch_down(dev, 0, 20, 30);
 	litest_touch_move_to(dev, 0, 20, 30, 90, 30, 10);
@@ -6621,10 +6829,9 @@ START_TEST(touchpad_disabled_double_mouse)
 
 	if (suspend_nonsending) {
 		/* Disable one external mouse -> don't expect touchpad events */
-		status = libinput_device_config_send_events_set_mode(
+		litest_assert_config(libinput_device_config_send_events_set_mode(
 			nonsending_mouse->libinput_device,
-			LIBINPUT_CONFIG_SEND_EVENTS_DISABLED);
-		litest_assert_enum_eq(status, LIBINPUT_CONFIG_STATUS_SUCCESS);
+			LIBINPUT_CONFIG_SEND_EVENTS_DISABLED));
 	}
 
 	litest_touch_down(dev, 0, 20, 30);
@@ -7330,7 +7537,7 @@ START_TEST(touchpad_speed_ignore_hovering_finger)
 	litest_touch_move_to_extended(dev, 2, 20, 20, 60, 80, axes, 20);
 	litest_drain_events(li);
 
-	/* second, third finger down withn same frame */
+	/* second, third finger down within the same frame */
 	litest_push_event_frame(dev);
 	litest_touch_down(dev, 0, 59, 70);
 	litest_touch_down(dev, 1, 65, 70);
@@ -7723,13 +7930,95 @@ START_TEST(touchpad_fuzz)
 }
 END_TEST
 
+START_TEST(touchpad_wobble_enables_hysteresis)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+
+	/* No fuzz, so hysteresis starts off and only wobble detection
+	 * switches it on */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_drain_events(li);
+
+	litest_touch_wobble(dev, 0, 50, 50);
+	litest_dispatch(li);
+
+	/* The wobble is purely horizontal. If hysteresis were switched on
+	 * against a stale center, the pointer would be pulled toward it
+	 * and move vertically too. */
+	struct libinput_event *event;
+	while ((event = libinput_get_event(li))) {
+		struct libinput_event_pointer *ptrev = litest_is_motion_event(event);
+		litest_assert_double_eq(libinput_event_pointer_get_dy(ptrev), 0.0);
+		libinput_event_destroy(event);
+	}
+
+	/* 3 units, inside the resolution/4 = 5 unit margin */
+	litest_touch_move(dev, 0, 50.2, 50);
+	litest_assert_empty_queue(li);
+
+	litest_touch_up(dev, 0);
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
+START_TEST(touchpad_hysteresis_disabled_by_quirk)
+{
+	struct litest_device *dev = litest_current_device();
+	struct libinput *li = dev->libinput;
+
+	/* AttrTouchpadHysteresis=0: the wobble that switches hysteresis on
+	 * in touchpad_wobble_enables_hysteresis must not do so here */
+	litest_touch_down(dev, 0, 50, 50);
+	litest_drain_events(li);
+
+	litest_touch_wobble(dev, 0, 50, 50);
+	litest_drain_events(li);
+
+	/* 3 units, inside the resolution/4 = 6 unit margin */
+	litest_touch_move(dev, 0, 50.1, 50);
+	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
+
+	litest_touch_up(dev, 0);
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
+START_TEST(touchpad_hysteresis_enabled_by_quirk)
+{
+	/* Same device with zero fuzz, renamed to match the
+	 * AttrTouchpadHysteresis=1 section of its quirk file */
+	_destroy_(litest_device) *dev =
+		litest_create_device_with_overrides(LITEST_TOUCHPAD_HYSTERESIS,
+						    "Touchpad Hysteresis 1",
+						    NULL,
+						    NULL,
+						    NULL);
+	struct libinput *li = dev->libinput;
+
+	litest_touch_down(dev, 0, 50, 50);
+	litest_drain_events(li);
+
+	/* No wobble: the hysteresis is on from the start, so a 3 unit move
+	 * inside the resolution/4 = 6 unit margin is discarded */
+	litest_touch_move(dev, 0, 50.1, 50);
+	litest_assert_empty_queue(li);
+
+	litest_touch_up(dev, 0);
+	litest_assert_empty_queue(li);
+}
+END_TEST
+
 TEST_COLLECTION(touchpad)
 {
 	/* clang-format off */
 	litest_add(touchpad_1fg_motion, LITEST_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_2fg_no_motion, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 
-	litest_add(touchpad_2fg_scroll, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT);
+	litest_with_parameters(params, "map", 'I', 2, litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LRM, "LRM"),
+						      litest_named_i32(LIBINPUT_CONFIG_TAP_MAP_LRN, "LRN")) {
+		litest_add_parametrized(touchpad_2fg_scroll, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT, params);
+	}
 	litest_add(touchpad_2fg_scroll_initially_diagonal, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT);
 	litest_add(touchpad_2fg_scroll_axis_lock, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT);
 	litest_add(touchpad_2fg_scroll_axis_lock_switch, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH|LITEST_SEMI_MT);
@@ -7777,6 +8066,10 @@ TEST_COLLECTION(touchpad)
 	}
 	litest_add(touchpad_circular_scroll_dead_zone, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
 	litest_add(touchpad_circular_scroll_method_change, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_circular_scroll_ring_reachable, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_circular_scroll_stop_event, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_circular_scroll_tap_enabled, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
+	litest_add(touchpad_circular_scroll_multifinger, LITEST_CIRCULAR_TOUCHPAD, LITEST_ANY);
 
 	litest_add(touchpad_left_handed, LITEST_TOUCHPAD|LITEST_BUTTON, LITEST_CLICKPAD);
 	litest_add_for_device(touchpad_left_handed_appletouch, LITEST_APPLETOUCH);
@@ -7880,6 +8173,9 @@ TEST_COLLECTION(touchpad)
 	litest_add_for_device(touchpad_end_start_touch, LITEST_WACOM_INTUOS5_FINGER);
 
 	litest_add(touchpad_fuzz, LITEST_TOUCHPAD, LITEST_ANY);
+	litest_add_for_device(touchpad_wobble_enables_hysteresis, LITEST_SYNAPTICS_RMI4);
+	litest_add_for_device(touchpad_hysteresis_disabled_by_quirk, LITEST_TOUCHPAD_HYSTERESIS);
+	litest_add_no_device(touchpad_hysteresis_enabled_by_quirk);
 	/* clang-format on */
 }
 
@@ -7967,6 +8263,7 @@ TEST_COLLECTION(touchpad_palm)
 	litest_add(touchpad_palm_detect_tool_palm, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm_on_off, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm_stale_after_sendevents, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
+	litest_add(touchpad_palm_detect_tool_palm_stale_slot_after_sendevents, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm_tap, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 	litest_add(touchpad_palm_detect_tool_palm_tap_after, LITEST_TOUCHPAD, LITEST_SINGLE_TOUCH);
 
