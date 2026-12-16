@@ -1,6 +1,7 @@
 libinput (1.33.0-1) UNRELEASED; urgency=medium
 
   * New upstream release.
+  * symbols: Updated.
 
  -- Timo Aaltonen <tjaalton@debian.org>  Wed, 16 Dec 2026 20:28:11 +0200
 

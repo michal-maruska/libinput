@@ -20,6 +20,7 @@ libinput.so.10 libinput10 #MINVER#
  LIBINPUT_1.2@LIBINPUT_1.2 1.2.0
  LIBINPUT_1.30@LIBINPUT_1.30 1.30.0
  LIBINPUT_1.31@LIBINPUT_1.31 1.31.0
+ LIBINPUT_1.33@LIBINPUT_1.33 1.33.0
  LIBINPUT_1.3@LIBINPUT_1.3 1.3.0
  LIBINPUT_1.4@LIBINPUT_1.4 1.4.0
  LIBINPUT_1.5@LIBINPUT_1.5 1.5.0
@@ -55,6 +56,19 @@ libinput.so.10 libinput10 #MINVER#
  libinput_device_config_click_get_default_method@LIBINPUT_0.12.0 0.15.0
  libinput_device_config_click_get_method@LIBINPUT_0.12.0 0.15.0
  libinput_device_config_click_get_methods@LIBINPUT_0.12.0 0.15.0
+ libinput_device_config_click_lock_get_buttons@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_default_buttons@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_default_mode@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_default_threshold@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_default_timeout@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_mode@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_modes@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_threshold@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_get_timeout@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_set_buttons@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_set_mode@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_set_threshold@LIBINPUT_1.33 1.33.0
+ libinput_device_config_click_lock_set_timeout@LIBINPUT_1.33 1.33.0
  libinput_device_config_click_set_clickfinger_button_map@LIBINPUT_1.26 1.26.0
  libinput_device_config_click_set_method@LIBINPUT_0.12.0 0.15.0
  libinput_device_config_dwt_get_default_enabled@LIBINPUT_0.21.0 0.21.0
@@ -106,14 +120,17 @@ libinput.so.10 libinput10 #MINVER#
  libinput_device_config_tap_get_default_drag_enabled@LIBINPUT_1.2 1.2.0
  libinput_device_config_tap_get_default_drag_lock_enabled@LIBINPUT_0.19.0 0.21.0
  libinput_device_config_tap_get_default_enabled@LIBINPUT_0.12.0 0.15.0
+ libinput_device_config_tap_get_default_multi_finger_drag_enabled@LIBINPUT_1.33 1.33.0
  libinput_device_config_tap_get_enabled@LIBINPUT_0.12.0 0.15.0
  libinput_device_config_tap_get_drag_enabled@LIBINPUT_1.2 1.2.0
  libinput_device_config_tap_get_drag_lock_enabled@LIBINPUT_0.19.0 0.21.0
  libinput_device_config_tap_get_finger_count@LIBINPUT_0.12.0 0.15.0
+ libinput_device_config_tap_get_multi_finger_drag_enabled@LIBINPUT_1.33 1.33.0
  libinput_device_config_tap_set_button_map@LIBINPUT_1.5 1.5.0
  libinput_device_config_tap_set_drag_enabled@LIBINPUT_1.2 1.2.0
  libinput_device_config_tap_set_drag_lock_enabled@LIBINPUT_0.19.0 0.21.0
  libinput_device_config_tap_set_enabled@LIBINPUT_0.12.0 0.15.0
+ libinput_device_config_tap_set_multi_finger_drag_enabled@LIBINPUT_1.33 1.33.0
  libinput_device_get_context@LIBINPUT_0.12.0 0.15.0
  libinput_device_get_device_group@LIBINPUT_0.12.0 0.15.0
  libinput_device_get_id_bustype@LIBINPUT_1.26 1.26.0
